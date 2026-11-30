@@ -249,9 +249,32 @@ public partial class BudgetService
         if (list.Count == 0)
             return;
 
-        var charges = LoadShareChargeLines(conn);
+        ApplyShareSummaries(list, LoadShareChargeLines(conn), LoadSharePaymentLines(conn));
+    }
+
+    /// <summary>
+    /// Page-scoped variant: loads only charges on these expenses and payments that touch them
+    /// (as the income row or through a charge), so ledger pages stay independent of history size.
+    /// </summary>
+    private void AttachShareSummariesScoped(
+        SqliteConnection conn, SqliteTransaction? tx, List<BudgetTransactionListItemModel> list)
+    {
+        if (list.Count == 0)
+            return;
+
+        var ids = list.Select(t => t.Id).ToList();
+        var charges = LoadShareChargeLinesScoped(conn, tx, ids);
+        var payments = LoadSharePaymentLinesScoped(conn, tx, ids, charges.Select(c => c.Id).ToList());
+
+        ApplyShareSummaries(list, charges, payments);
+    }
+
+    private static void ApplyShareSummaries(
+        List<BudgetTransactionListItemModel> list,
+        List<BudgetShareChargeLineModel> charges,
+        List<SharePaymentLoad> payments)
+    {
         var byExpense = charges.GroupBy(c => c.ExpenseTransactionId).ToDictionary(g => g.Key, g => g.ToList());
-        var payments = LoadSharePaymentLines(conn);
         var byIncome = payments.GroupBy(p => p.IncomeTransactionId)
             .ToDictionary(g => g.Key, g => g.Select(p => p.Line).ToList());
 
@@ -338,6 +361,112 @@ public partial class BudgetService
             JOIN BudgetTransactions t ON t.Id = c.ExpenseTransactionId
             ORDER BY p.Id";
         var list = new List<SharePaymentLoad>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new SharePaymentLoad(
+                reader.GetInt32(0),
+                new BudgetSharePaymentLineModel
+                {
+                    IncomeTransactionId = reader.GetInt32(0),
+                    ChargeId = reader.GetInt32(1),
+                    Amount = reader.GetDouble(2),
+                    OwedByLabel = reader.GetString(3),
+                    Merchant = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    ExpenseDate = reader.IsDBNull(5) ? null : reader.GetString(5),
+                    ExpenseTransactionId = reader.GetInt32(6)
+                }));
+        }
+
+        return list;
+    }
+
+    private static List<BudgetShareChargeLineModel> LoadShareChargeLinesScoped(
+        SqliteConnection conn, SqliteTransaction? tx, List<int> expenseIds)
+    {
+        var list = new List<BudgetShareChargeLineModel>();
+        if (expenseIds.Count == 0)
+            return list;
+
+        var names = string.Join(",", Enumerable.Range(0, expenseIds.Count).Select(i => $"$e{i}"));
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $@"
+            SELECT c.Id, c.ExpenseTransactionId, c.OwedByUserId, c.OwedByLabel, c.Amount, c.Status,
+                   IFNULL((SELECT SUM(p.Amount) FROM BudgetSharePayments p WHERE p.ChargeId = c.Id), 0),
+                   t.Merchant, t.TransactionDate, t.Amount
+            FROM BudgetShareCharges c
+            JOIN BudgetTransactions t ON t.Id = c.ExpenseTransactionId
+            WHERE c.ExpenseTransactionId IN ({names})
+            ORDER BY c.Id DESC";
+        for (var i = 0; i < expenseIds.Count; i++)
+            cmd.Parameters.AddWithValue($"$e{i}", expenseIds[i]);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var amount = reader.GetDouble(4);
+            var paid = reader.GetDouble(6);
+            ulong? owedBy = reader.IsDBNull(2) ? null : (ulong)reader.GetInt64(2);
+            if (owedBy == 0) owedBy = null;
+            var label = reader.GetString(3);
+            if (string.IsNullOrWhiteSpace(label) && owedBy is > 0)
+                label = HouseholdIdentity.MemberLabel(owedBy.Value);
+            list.Add(new BudgetShareChargeLineModel
+            {
+                Id = reader.GetInt32(0),
+                ExpenseTransactionId = reader.GetInt32(1),
+                OwedByUserId = owedBy,
+                OwedByLabel = label,
+                Amount = amount,
+                PaidAmount = paid,
+                Remaining = Math.Max(0, amount - paid),
+                Status = reader.GetString(5),
+                Merchant = reader.IsDBNull(7) ? null : reader.GetString(7),
+                ExpenseDate = reader.IsDBNull(8) ? null : reader.GetString(8),
+                ExpenseAmount = reader.GetDouble(9)
+            });
+        }
+
+        return list;
+    }
+
+    private static List<SharePaymentLoad> LoadSharePaymentLinesScoped(
+        SqliteConnection conn, SqliteTransaction? tx, List<int> expenseIds, List<int> chargeIds)
+    {
+        var list = new List<SharePaymentLoad>();
+        var clauses = new List<string>();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+
+        if (expenseIds.Count > 0)
+        {
+            var names = string.Join(",", Enumerable.Range(0, expenseIds.Count).Select(i => $"$i{i}"));
+            clauses.Add($"p.IncomeTransactionId IN ({names})");
+            for (var i = 0; i < expenseIds.Count; i++)
+                cmd.Parameters.AddWithValue($"$i{i}", expenseIds[i]);
+        }
+
+        if (chargeIds.Count > 0)
+        {
+            var names = string.Join(",", Enumerable.Range(0, chargeIds.Count).Select(i => $"$c{i}"));
+            clauses.Add($"p.ChargeId IN ({names})");
+            for (var i = 0; i < chargeIds.Count; i++)
+                cmd.Parameters.AddWithValue($"$c{i}", chargeIds[i]);
+        }
+
+        if (clauses.Count == 0)
+            return list;
+
+        cmd.CommandText = $@"
+            SELECT p.IncomeTransactionId, p.ChargeId, p.Amount, c.OwedByLabel, t.Merchant, t.TransactionDate,
+                   c.ExpenseTransactionId
+            FROM BudgetSharePayments p
+            JOIN BudgetShareCharges c ON c.Id = p.ChargeId
+            JOIN BudgetTransactions t ON t.Id = c.ExpenseTransactionId
+            WHERE {string.Join(" OR ", clauses)}
+            ORDER BY p.Id";
+
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {

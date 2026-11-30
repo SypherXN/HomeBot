@@ -55,20 +55,18 @@ public class CalendarCommands : InteractionModuleBase<SocketInteractionContext>
 
             string type = string.IsNullOrWhiteSpace(start) ? "task" : "event";
 
-            DateTime? parsedStart = DateParser.Parse(start);
-
             var tzRaw = _config.Get("timezone");
             var tz = TimeZoneResolver.Resolve(
                 string.IsNullOrWhiteSpace(tzRaw) ? null : tzRaw,
                 TimeZoneResolver.DefaultHouseholdTimeZoneId);
 
-            string finalStart = start;
-
-            if (parsedStart.HasValue)
-            {
-                var utc = TimeZoneInfo.ConvertTimeToUtc(parsedStart.Value, tz);
-                finalStart = utc.ToString("yyyy-MM-dd HH:mm");
-            }
+            // Same normalization as the web create path (and EditItem's rule), so the two cannot drift.
+            string finalStart = string.IsNullOrWhiteSpace(start)
+                ? start
+                : CalendarService.NormalizeCalendarUserInputToUtcStorage(start.Trim(), tz);
+            string finalEnd = string.IsNullOrWhiteSpace(end)
+                ? end
+                : CalendarService.NormalizeCalendarUserInputToUtcStorage(end.Trim(), tz);
 
             ulong? assignedId = null;
 
@@ -87,7 +85,7 @@ public class CalendarCommands : InteractionModuleBase<SocketInteractionContext>
                 title,
                 type,
                 finalStart,
-                end,
+                finalEnd,
                 allDay,
                 reminderValue,
                 assignedId,
@@ -160,7 +158,25 @@ public class CalendarCommands : InteractionModuleBase<SocketInteractionContext>
         string notes = "",
         string link = "")
     {
-        _calendar.EditItem(id, title, start, end, description, notes, link, null);
+        // Same household-zone rule as Add; EditItem then replays the already-UTC value unchanged.
+        var tzRaw = _config.Get("timezone");
+        var tz = TimeZoneResolver.Resolve(
+            string.IsNullOrWhiteSpace(tzRaw) ? null : tzRaw,
+            TimeZoneResolver.DefaultHouseholdTimeZoneId);
+
+        string finalStart = string.IsNullOrWhiteSpace(start)
+            ? start
+            : CalendarService.NormalizeCalendarUserInputToUtcStorage(start.Trim(), tz);
+        string finalEnd = string.IsNullOrWhiteSpace(end)
+            ? end
+            : CalendarService.NormalizeCalendarUserInputToUtcStorage(end.Trim(), tz);
+
+        // Only stamp the household zone when a time actually changed; a title-only edit leaves the row's zone alone.
+        var timezone = string.IsNullOrWhiteSpace(start) && string.IsNullOrWhiteSpace(end)
+            ? null
+            : TimeZoneResolver.ToStorageId(tz);
+
+        _calendar.EditItem(id, title, finalStart, finalEnd, description, notes, link, timezone);
 
         await RespondAsync("✏️ Calendar item updated");
     }

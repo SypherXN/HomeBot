@@ -54,22 +54,88 @@ function parseRetryAfterSeconds(retryAfter: string | null): number | undefined {
   return undefined;
 }
 
-async function trySilentRefreshOnce(): Promise<string | null> {
-  const rt = localStorage.getItem(AUTH_STORAGE_REFRESH)?.trim();
+/** Bound for the refresh request so one hung call cannot stall every 401 retry in the tab. */
+const REFRESH_TIMEOUT_MS = 8000;
+
+/** Timeout signal for the refresh fetch; browsers without AbortSignal.timeout run unbounded. */
+function refreshTimeoutSignal(): AbortSignal | undefined {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(REFRESH_TIMEOUT_MS)
+    : undefined;
+}
+
+/** Cross-tab channel: a rotation in one tab is adopted by every other open tab. */
+const AUTH_BROADCAST_CHANNEL = "homebot-auth";
+
+let authChannel: BroadcastChannel | null = null;
+
+/** Write a rotated pair and notify this tab's in-memory auth state. */
+function adoptRefreshedTokens(detail: AuthAccessRefreshedDetail): void {
+  localStorage.setItem(AUTH_STORAGE_TOKEN, detail.accessToken);
+  localStorage.setItem(AUTH_STORAGE_REFRESH, detail.refreshToken);
+  window.dispatchEvent(
+    new CustomEvent<AuthAccessRefreshedDetail>(AUTH_ACCESS_REFRESHED_EVENT, { detail })
+  );
+}
+
+/** Receivers only adopt; republishing here would ping-pong the pair between tabs. */
+function onAuthBroadcast(ev: MessageEvent<AuthAccessRefreshedDetail>): void {
+  const d = ev.data;
+  if (typeof d?.accessToken !== "string" || typeof d?.refreshToken !== "string") return;
+  // Only a tab with a session may adopt a peer's rotation; otherwise a sign-out (which clears
+  // this key) could be undone by a peer, or a never-signed-in tab could gain a session.
+  if (!localStorage.getItem(AUTH_STORAGE_REFRESH)?.trim()) return;
+  adoptRefreshedTokens(d);
+}
+
+/** Optional: browsers without BroadcastChannel just skip cross-tab adoption. */
+function ensureAuthChannel(): BroadcastChannel | null {
+  if (authChannel) return authChannel;
+  if (typeof BroadcastChannel !== "function") return null;
+  const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+  ch.onmessage = onAuthBroadcast;
+  authChannel = ch;
+  return ch;
+}
+
+// Listen from module load so another tab's rotation is adopted before this tab refreshes.
+ensureAuthChannel();
+
+async function refreshAccessTokenOnce(): Promise<string | null> {
+  const sentRefresh = localStorage.getItem(AUTH_STORAGE_REFRESH);
+  const rt = sentRefresh?.trim();
   if (!rt) return null;
   try {
-    const r = await postAuthRefresh(rt);
-    localStorage.setItem(AUTH_STORAGE_TOKEN, r.accessToken);
-    localStorage.setItem(AUTH_STORAGE_REFRESH, r.refreshToken);
-    window.dispatchEvent(
-      new CustomEvent<AuthAccessRefreshedDetail>(AUTH_ACCESS_REFRESHED_EVENT, {
-        detail: { accessToken: r.accessToken, refreshToken: r.refreshToken },
-      })
-    );
+    const r = await postAuthRefresh(rt, refreshTimeoutSignal());
+    // Signed out or rotated by another context while the request was in flight: drop the response.
+    if (localStorage.getItem(AUTH_STORAGE_REFRESH) !== sentRefresh) return null;
+    const detail: AuthAccessRefreshedDetail = {
+      accessToken: r.accessToken,
+      refreshToken: r.refreshToken,
+    };
+    adoptRefreshedTokens(detail);
+    try {
+      ensureAuthChannel()?.postMessage(detail);
+    } catch {
+      // Publish is best-effort; the rotation already succeeded locally.
+    }
     return r.accessToken;
   } catch {
     return null;
   }
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+/** Concurrent 401 retries share one refresh; a failed refresh clears the gate and returns null. */
+function trySilentRefreshOnce(): Promise<string | null> {
+  if (!refreshInFlight) {
+    const pending = refreshAccessTokenOnce().finally(() => {
+      if (refreshInFlight === pending) refreshInFlight = null;
+    });
+    refreshInFlight = pending;
+  }
+  return refreshInFlight;
 }
 
 function rateLimitUserMessage(retryAfterSec: number | undefined): string {

@@ -110,6 +110,14 @@ import BudgetTrendChart from "./budget/BudgetTrendChart";
 import BudgetUpcomingBills from "./budget/BudgetUpcomingBills";
 import BudgetWeekHeatmap from "./budget/BudgetWeekHeatmap";
 import BudgetCategorizeRulesPanel from "./settings/BudgetCategorizeRulesPanel";
+import {
+  budgetLoadPlan,
+  createRequestGuard,
+  fetchAllMonthTransactions,
+  mergeTransactions,
+  type BudgetTab,
+  type PlanSection,
+} from "./budget/budgetPageData";
 
 const CHART_COLORS_DARK = ["#00f0ff", "#a855f7", "#34d399", "#fbbf24", "#fb7185", "#38bdf8", "#e879f9", "#a3e635"];
 // Deeper twins of the neon ramp so slices stay legible on the light canvas.
@@ -163,8 +171,6 @@ function hasActiveFilters(f: BudgetFilters, spender: string, categoryId: number 
 }
 
 type ChartMode = "category" | "user";
-type BudgetTab = "overview" | "ledger" | "splits" | "plan";
-type PlanSection = "plan" | "accounts" | "bills" | "goals" | "year" | "tools";
 type ScopeView = "everyone" | "mine";
 
 export default function BudgetPage() {
@@ -224,7 +230,9 @@ export default function BudgetPage() {
     if (!highlightId || ledgerItems.some((r) => r.id === highlightId)) return;
     const found = monthTxAll.find((r) => r.id === highlightId);
     if (!found) return;
-    setLedgerItems((prev) => (prev.some((r) => r.id === highlightId) ? prev : [found, ...prev]));
+    setLedgerItems((prev) =>
+      prev.some((r) => r.id === highlightId) ? prev : mergeTransactions([found], prev)
+    );
   }, [highlightId, ledgerItems, monthTxAll]);
 
   const [envelopes, setEnvelopes] = useState<BudgetEnvelope[]>([]);
@@ -307,58 +315,89 @@ export default function BudgetPage() {
     [tok, actor]
   );
 
-  // Core month-scoped data; not refetched when only the ledger page / trend window changes.
+  const loadPlan = useMemo(
+    () => budgetLoadPlan(tab, planSection, budgetMode),
+    [tab, planSection, budgetMode]
+  );
+
+  // Latest-wins guards: a slow response for an old month/tab must not land on the new one.
+  const coreGuard = useRef(createRequestGuard());
+  const txGuard = useRef(createRequestGuard());
+  const monthFeedGuard = useRef(createRequestGuard());
+  const trendsGuard = useRef(createRequestGuard());
+  // Readiness is state so the sentinel observer re-subscribes when ledger page 0 lands;
+  // the ref is the synchronous check for the window before that re-render.
+  const ledgerReadyRef = useRef(false);
+  const [ledgerReady, setLedgerReady] = useState(false);
+  const markLedgerReady = useCallback((ready: boolean) => {
+    ledgerReadyRef.current = ready;
+    setLedgerReady(ready);
+  }, []);
+  const appendInFlightRef = useRef(false);
+  const appendTokenRef = useRef(0);
+
+  // Fetches only the datasets the visible tab/section renders (see budgetLoadPlan).
   const loadCore = useCallback(async () => {
     if (!tok) return;
+    const plan = loadPlan;
+    const req = coreGuard.current.begin();
     try {
       const spenderQ = spenderFilter || undefined;
-      const [cats, tags, sm, catSlices, userSlices, envs, g, ip, fc, notes, au, tax, rates, billRows, recurringRows, accts, skips, shares] =
+      const [cats, accts, shares, tags, sm, catSlices, userSlices, envs, g, ip, fc, notes, au, tax, rates, billRows, recurringRows, skips] =
         await Promise.all([
           getBudgetCategories(tok),
-          getBudgetTags(tok).catch(() => [] as string[]),
-          getBudgetSummaryMonth(tok, month, { spentByUserId: spenderQ }),
-          getBudgetSummaryByCategory(tok, month, { spentByUserId: spenderQ }),
-          getBudgetSummaryByUser(tok, month),
-          getBudgetEnvelopes(tok, month),
-          getBudgetGoals(tok),
-          getBudgetIncomePlan(tok, month).catch(() => null),
-          getBudgetForecast(tok, month).catch(() => [] as BudgetForecastCategory[]),
-          getBudgetNotifications(tok).catch(() => [] as BudgetNotificationItem[]),
-          getBudgetAudit(tok, 50).catch(() => [] as BudgetAuditEntry[]),
-          getBudgetTaxSummary(tok, Number(month.slice(0, 4))).catch(() => [] as BudgetTaxSummaryLine[]),
-          getBudgetExchangeRates(tok).catch(() => [] as BudgetExchangeRate[]),
-          getBudgetBills(tok, true).catch(() => [] as BudgetBill[]),
-          getBudgetRecurring(tok, true).catch(() => [] as BudgetRecurring[]),
           getBudgetAccounts(tok).catch(() => [] as BudgetAccount[]),
-          getBudgetBillSkips(tok, month).catch(() => ({ billIds: [] as number[] })),
           getBudgetShares(tok).catch(() => null),
+          plan.tags ? getBudgetTags(tok).catch(() => [] as string[]) : null,
+          plan.summary ? getBudgetSummaryMonth(tok, month, { spentByUserId: spenderQ }) : null,
+          plan.charts ? getBudgetSummaryByCategory(tok, month, { spentByUserId: spenderQ }) : null,
+          plan.charts ? getBudgetSummaryByUser(tok, month) : null,
+          plan.envelopes ? getBudgetEnvelopes(tok, month) : null,
+          plan.goals ? getBudgetGoals(tok) : null,
+          plan.incomePlan ? getBudgetIncomePlan(tok, month).catch(() => null) : null,
+          plan.forecast ? getBudgetForecast(tok, month).catch(() => [] as BudgetForecastCategory[]) : null,
+          plan.notifications ? getBudgetNotifications(tok).catch(() => [] as BudgetNotificationItem[]) : null,
+          plan.audit ? getBudgetAudit(tok, 50).catch(() => [] as BudgetAuditEntry[]) : null,
+          plan.tax ? getBudgetTaxSummary(tok, Number(month.slice(0, 4))).catch(() => [] as BudgetTaxSummaryLine[]) : null,
+          plan.rates ? getBudgetExchangeRates(tok).catch(() => [] as BudgetExchangeRate[]) : null,
+          plan.bills ? getBudgetBills(tok, true).catch(() => [] as BudgetBill[]) : null,
+          plan.recurring ? getBudgetRecurring(tok, true).catch(() => [] as BudgetRecurring[]) : null,
+          plan.billSkips ? getBudgetBillSkips(tok, month).catch(() => ({ billIds: [] as number[] })) : null,
         ]);
+      if (!coreGuard.current.isCurrent(req)) return;
       setCategories(cats);
-      setAllTags(tags);
-      setSummary(sm);
-      setByCategory(catSlices);
-      setByUser(userSlices);
-      setEnvelopes(envs);
-      setGoals(g);
-      setIncomePlan(ip);
-      setForecast(fc);
-      setNotifications(notes);
-      setAudit(au);
-      setTaxSummary(tax);
-      setExchangeRates(rates);
-      setBills(billRows);
-      setRecurring(recurringRows);
       setAccounts(accts);
-      setSkippedBillIds(skips.billIds);
       setSharesOverview(shares);
+      if (plan.tags) setAllTags(tags ?? []);
+      if (plan.summary) setSummary(sm);
+      if (plan.charts) {
+        setByCategory(catSlices ?? []);
+        setByUser(userSlices ?? []);
+      }
+      if (plan.envelopes) setEnvelopes(envs ?? []);
+      if (plan.goals) setGoals(g ?? []);
+      if (plan.incomePlan) setIncomePlan(ip);
+      if (plan.forecast) setForecast(fc ?? []);
+      if (plan.notifications) setNotifications(notes ?? []);
+      if (plan.audit) setAudit(au ?? []);
+      if (plan.tax) setTaxSummary(tax ?? []);
+      if (plan.rates) setExchangeRates(rates ?? []);
+      if (plan.bills) setBills(billRows ?? []);
+      if (plan.recurring) setRecurring(recurringRows ?? []);
+      if (plan.billSkips) setSkippedBillIds(skips?.billIds ?? []);
     } catch (e) {
+      if (!coreGuard.current.isCurrent(req)) return;
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [tok, month, spenderFilter]);
+  }, [tok, month, spenderFilter, loadPlan]);
 
+  /** Returns whether the loaded page was applied (a superseded page must not advance pagination). */
   const loadTx = useCallback(
-    async (page: number, append: boolean) => {
-      if (!tok) return;
+    async (page: number, append: boolean): Promise<boolean> => {
+      if (!tok || !loadPlan.transactions) return false;
+      if (append && !ledgerReadyRef.current) return false;
+      const req = txGuard.current.begin();
+      if (!append) markLedgerReady(false);
       try {
         const txs = await getBudgetTransactions(tok, page, {
           month,
@@ -371,45 +410,50 @@ export default function BudgetPage() {
           tag: appliedFilters.tag || undefined,
           accountId: appliedFilters.accountId || undefined,
         });
+        if (!txGuard.current.isCurrent(req)) return false;
         setTxData(txs);
         setLedgerHasNext(txs.hasNext);
-        setLedgerItems((prev) => (append ? [...prev, ...txs.items] : txs.items));
+        setLedgerItems((prev) =>
+          append ? mergeTransactions(prev, txs.items) : mergeTransactions([], txs.items)
+        );
+        markLedgerReady(true);
+        return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (txGuard.current.isCurrent(req)) setError(e instanceof Error ? e.message : String(e));
+        return false;
       }
     },
-    [tok, month, spenderFilter, appliedFilters, categoryFilter]
+    [tok, month, spenderFilter, appliedFilters, categoryFilter, loadPlan, markLedgerReady]
   );
 
   const loadMonthTxAll = useCallback(async () => {
-    if (!tok) return;
+    if (!tok || (!loadPlan.monthFeed && highlightId == null)) return;
+    const req = monthFeedGuard.current.begin();
     try {
-      const all: BudgetTransactionListItem[] = [];
-      let page = 0;
-      let hasNext = true;
-      while (hasNext && page < 5) {
-        const txs = await getBudgetTransactions(tok, page, {
-          month,
-          spentByUserId: spenderFilter || undefined,
-        });
-        all.push(...txs.items);
-        hasNext = txs.hasNext;
-        page++;
-      }
+      const all = await fetchAllMonthTransactions(
+        (page) => getBudgetTransactions(tok, page, { month, spentByUserId: spenderFilter || undefined }),
+        () => monthFeedGuard.current.isCurrent(req)
+      );
+      if (all == null || !monthFeedGuard.current.isCurrent(req)) return;
       setMonthTxAll(all);
-    } catch {
+    } catch (e) {
+      if (!monthFeedGuard.current.isCurrent(req)) return;
+      // Surface a failed feed; never show a partial month as a complete ranking.
       setMonthTxAll([]);
+      setError(e instanceof Error ? e.message : String(e));
     }
-  }, [tok, month, spenderFilter]);
+  }, [tok, month, spenderFilter, loadPlan, highlightId]);
 
   const loadTrends = useCallback(async () => {
-    if (!tok) return;
+    if (!tok || !loadPlan.trends) return;
+    const req = trendsGuard.current.begin();
     try {
-      setTrends(await getBudgetTrends(tok, trendMonths, trendGroupBy));
+      const next = await getBudgetTrends(tok, trendMonths, trendGroupBy);
+      if (trendsGuard.current.isCurrent(req)) setTrends(next);
     } catch {
-      setTrends([]);
+      if (trendsGuard.current.isCurrent(req)) setTrends([]);
     }
-  }, [tok, trendMonths, trendGroupBy]);
+  }, [tok, trendMonths, trendGroupBy, loadPlan]);
 
   const load = useCallback(async () => {
     if (!tok) return;
@@ -426,32 +470,50 @@ export default function BudgetPage() {
     void loadTx(0, false);
   }, [tok, month, spenderFilter, appliedFilters, categoryFilter, loadTx]);
   useEffect(() => {
-    if (tab === "overview") void loadMonthTxAll();
-  }, [tab, loadMonthTxAll]);
+    const guard = monthFeedGuard.current;
+    void loadMonthTxAll();
+    return () => {
+      // Leaving the overview (or unmounting) invalidates any feed still paging.
+      guard.begin();
+    };
+  }, [loadMonthTxAll]);
   useEffect(() => {
     void loadTrends();
   }, [loadTrends]);
 
   useEffect(() => {
-    if (tab !== "ledger" || !ledgerHasNext || ledgerLoadingMore) return;
+    if (tab !== "ledger" || !ledgerReady || !ledgerHasNext) return;
     const el = ledgerSentinelRef.current;
     if (!el) return;
     const obs = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setLedgerLoadingMore(true);
-          const nextPage = ledgerPage + 1;
-          void loadTx(nextPage, true).finally(() => {
-            setLedgerPage(nextPage);
+        if (!entries.some((e) => e.isIntersecting)) return;
+        if (appendInFlightRef.current || !ledgerReadyRef.current) return;
+        const token = appendTokenRef.current + 1;
+        appendTokenRef.current = token;
+        appendInFlightRef.current = true;
+        setLedgerLoadingMore(true);
+        const nextPage = ledgerPage + 1;
+        void loadTx(nextPage, true)
+          .then((applied) => {
+            if (applied && appendTokenRef.current === token) setLedgerPage(nextPage);
+          })
+          .finally(() => {
+            if (appendTokenRef.current !== token) return;
+            appendInFlightRef.current = false;
             setLedgerLoadingMore(false);
           });
-        }
       },
       { rootMargin: "200px" }
     );
     obs.observe(el);
-    return () => obs.disconnect();
-  }, [tab, ledgerHasNext, ledgerLoadingMore, ledgerPage, loadTx]);
+    return () => {
+      obs.disconnect();
+      appendTokenRef.current += 1;
+      appendInFlightRef.current = false;
+      setLedgerLoadingMore(false);
+    };
+  }, [tab, ledgerReady, ledgerHasNext, ledgerPage, loadTx]);
 
   const chartSlices = chartMode === "category" ? byCategory : byUser;
   const chartData = chartSlices.map((slice) => ({

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  apiJson,
   deleteBuyItem,
+  getAuthMe,
   getBudgetAccounts,
   getBudgetCategories,
   getBudgetNotifications,
@@ -14,6 +16,7 @@ import {
   getMoneyTransactions,
   getWishlist,
   patchBudgetTransaction,
+  postAuthLogin,
   postBudgetTransaction,
   putBudgetAccountOrder,
   postBuyItem,
@@ -24,10 +27,86 @@ import {
   postWishlistItem,
   putBuyStoreCatalog,
 } from "./api";
-import { createHomeBotFetchMock, getCalls } from "./test/fetchMock";
+import { AUTH_ACCESS_REFRESHED_EVENT, AUTH_STORAGE_REFRESH, AUTH_STORAGE_TOKEN } from "./auth/storageKeys";
+import { createHomeBotFetchMock, getCalls, jsonResponse } from "./test/fetchMock";
 
 const TOKEN = "test-bearer";
 const ACTOR = "300001";
+
+const REFRESH_BODY = {
+  accessToken: "fresh-access",
+  refreshToken: "fresh-refresh",
+  tokenType: "Bearer",
+  expiresInSeconds: 900,
+  username: "u",
+  discordUserId: "1",
+  refreshExpiresInSeconds: 86400,
+};
+
+type RefreshTestCall = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal | null;
+};
+
+const isRefresh = (c: RefreshTestCall) => c.url.includes("/api/auth/refresh");
+const isBuyItems = (c: RefreshTestCall) => c.url.includes("/api/buy/items");
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/**
+ * jsdom 29 has no BroadcastChannel, so fake one and fan messages out to the other
+ * "tabs" (instances). Hoisted so the api module binds its listener at import time.
+ */
+const crossTab = vi.hoisted(() => {
+  class FakeBroadcastChannel {
+    static instances: FakeBroadcastChannel[] = [];
+    readonly name: string;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    readonly posted: unknown[] = [];
+    constructor(name: string) {
+      this.name = name;
+      FakeBroadcastChannel.instances.push(this);
+    }
+    postMessage(data: unknown) {
+      this.posted.push(data);
+      for (const other of FakeBroadcastChannel.instances) {
+        if (other !== this) other.onmessage?.({ data } as MessageEvent);
+      }
+    }
+    close() {}
+  }
+  (globalThis as unknown as { BroadcastChannel?: unknown }).BroadcastChannel = FakeBroadcastChannel;
+  return { FakeBroadcastChannel };
+});
+
+/** Fetch stub recording calls; the caller decides each response. */
+function installRefreshFetch(handle: (call: RefreshTestCall) => Response | Promise<Response>) {
+  const calls: RefreshTestCall[] = [];
+  const mock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers: Record<string, string> = {};
+    if (init?.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (init?.headers && typeof init.headers === "object") {
+      Object.assign(headers, init.headers as Record<string, string>);
+    }
+    const call: RefreshTestCall = {
+      url,
+      method: (init?.method ?? "GET").toUpperCase(),
+      headers,
+      body: typeof init?.body === "string" ? init.body : undefined,
+      signal: init?.signal,
+    };
+    calls.push(call);
+    return handle(call);
+  }) as typeof fetch;
+  vi.stubGlobal("fetch", mock);
+  return { calls, mock };
+}
 
 describe("API client — all subsystems", () => {
   let fetchMock: ReturnType<typeof createHomeBotFetchMock>;
@@ -36,6 +115,7 @@ describe("API client — all subsystems", () => {
     vi.stubEnv("VITE_API_BASE_URL", "http://localhost:5050");
     fetchMock = createHomeBotFetchMock();
     vi.stubGlobal("fetch", fetchMock);
+    for (const channel of crossTab.FakeBroadcastChannel.instances) channel.posted.length = 0;
   });
 
   afterEach(() => {
@@ -46,6 +126,26 @@ describe("API client — all subsystems", () => {
   function lastCall() {
     const calls = getCalls(fetchMock);
     return calls[calls.length - 1]!;
+  }
+
+  /** The channel the api module opened at import time (first instance created). */
+  function moduleChannel() {
+    return crossTab.FakeBroadcastChannel.instances[0]!;
+  }
+
+  /** Drive one successful rotation in this tab: 401, refresh, retry. */
+  async function rotateHere() {
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    installRefreshFetch((call) => {
+      if (isRefresh(call)) return jsonResponse(REFRESH_BODY);
+      if (isBuyItems(call)) {
+        return call.headers.Authorization === "Bearer stale"
+          ? new Response("expired", { status: 401, statusText: "Unauthorized" })
+          : jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+    await apiJson("/api/buy/items", { token: "stale" });
   }
 
   it("reads public health and meta without auth header", async () => {
@@ -194,5 +294,314 @@ describe("API client — all subsystems", () => {
     expect(lastCall().method).toBe("DELETE");
     expect(lastCall().url).toContain("/api/buy/items/42");
     expect(lastCall().headers.Authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("shares one in-flight refresh across simultaneous 401 retries", async () => {
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    let releaseRefresh!: (r: Response) => void;
+    const refreshGate = new Promise<Response>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let itemHits = 0;
+    const { calls } = installRefreshFetch((call) => {
+      if (isRefresh(call)) return refreshGate;
+      if (isBuyItems(call)) {
+        itemHits += 1;
+        if (call.headers.Authorization === "Bearer stale") {
+          return new Response("expired", { status: 401, statusText: "Unauthorized" });
+        }
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+
+    const results = Promise.all(
+      Array.from({ length: 5 }, () => apiJson<{ ok: boolean }>("/api/buy/items", { token: "stale" }))
+    );
+
+    await tick();
+    expect(itemHits).toBe(5);
+    expect(calls.filter(isRefresh)).toHaveLength(1);
+
+    releaseRefresh(jsonResponse(REFRESH_BODY));
+    const settled = await results;
+
+    expect(settled).toHaveLength(5);
+    expect(settled.every((r) => r.ok)).toBe(true);
+    expect(calls.filter(isRefresh)).toHaveLength(1);
+    expect(itemHits).toBe(10);
+    expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("fresh-access");
+    expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("fresh-refresh");
+  });
+
+  it("a failed refresh clears the gate without looping and each request retries once", async () => {
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    let refreshCount = 0;
+    let itemHits = 0;
+    let itemAlways401 = false;
+    installRefreshFetch((call) => {
+      if (isRefresh(call)) {
+        refreshCount += 1;
+        if (refreshCount === 1) {
+          return new Response("bad refresh", { status: 401, statusText: "Unauthorized" });
+        }
+        return jsonResponse(REFRESH_BODY);
+      }
+      if (isBuyItems(call)) {
+        itemHits += 1;
+        if (itemAlways401 || call.headers.Authorization === "Bearer stale") {
+          return new Response("expired", { status: 401, statusText: "Unauthorized" });
+        }
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+
+    await expect(apiJson("/api/buy/items", { token: "stale" })).rejects.toThrow("401");
+    expect(refreshCount).toBe(1);
+    expect(itemHits).toBe(1);
+
+    // Gate was cleared, so a later 401 refreshes again; this time it retries once.
+    await expect(apiJson("/api/buy/items", { token: "stale" })).resolves.toMatchObject({ ok: true });
+    expect(refreshCount).toBe(2);
+    expect(itemHits).toBe(3);
+
+    // A still-401 retry does not refresh a second time (_authRetry).
+    itemAlways401 = true;
+    await expect(apiJson("/api/buy/items", { token: "stale" })).rejects.toThrow("401");
+    expect(refreshCount).toBe(3);
+    expect(itemHits).toBe(5);
+  });
+
+  it("does not refresh auth endpoints on 401", async () => {
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    const { calls } = installRefreshFetch((call) => {
+      if (call.url.includes("/api/auth/")) {
+        return new Response("denied", { status: 401, statusText: "Unauthorized" });
+      }
+      return jsonResponse({});
+    });
+
+    await expect(getAuthMe("stale")).rejects.toThrow("401");
+    await expect(postAuthLogin("u", "p")).rejects.toThrow("401");
+
+    expect(calls.filter(isRefresh)).toHaveLength(0);
+  });
+
+  it("drops a refresh response when the session was signed out mid-flight", async () => {
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    let releaseRefresh!: (r: Response) => void;
+    const refreshGate = new Promise<Response>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let itemHits = 0;
+    installRefreshFetch((call) => {
+      if (isRefresh(call)) return refreshGate;
+      if (isBuyItems(call)) {
+        itemHits += 1;
+        return new Response("expired", { status: 401, statusText: "Unauthorized" });
+      }
+      return jsonResponse({});
+    });
+    const events: unknown[] = [];
+    const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    try {
+      const pending = apiJson("/api/buy/items", { token: "stale" });
+      await tick();
+      expect(itemHits).toBe(1);
+
+      // Sign-out clears both keys while the refresh is still outstanding.
+      localStorage.removeItem(AUTH_STORAGE_TOKEN);
+      localStorage.removeItem(AUTH_STORAGE_REFRESH);
+
+      releaseRefresh(jsonResponse(REFRESH_BODY));
+      await expect(pending).rejects.toThrow("401");
+
+      expect(itemHits).toBe(1);
+      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBeNull();
+      expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBeNull();
+      expect(events).toHaveLength(0);
+    } finally {
+      window.removeEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    }
+  });
+
+  it("drops a stale refresh response when another context rotated the token", async () => {
+    localStorage.setItem(AUTH_STORAGE_TOKEN, "old-access");
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    let releaseRefresh!: (r: Response) => void;
+    const refreshGate = new Promise<Response>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    installRefreshFetch((call) => {
+      if (isRefresh(call)) return refreshGate;
+      if (isBuyItems(call)) {
+        return new Response("expired", { status: 401, statusText: "Unauthorized" });
+      }
+      return jsonResponse({});
+    });
+    const events: unknown[] = [];
+    const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    try {
+      const pending = apiJson("/api/buy/items", { token: "stale" });
+      await tick();
+
+      // Another tab rotated the session while this refresh was in flight.
+      localStorage.setItem(AUTH_STORAGE_REFRESH, "rotated-elsewhere");
+      localStorage.setItem(AUTH_STORAGE_TOKEN, "other-tab-access");
+
+      releaseRefresh(jsonResponse(REFRESH_BODY));
+      await expect(pending).rejects.toThrow("401");
+
+      expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("rotated-elsewhere");
+      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("other-tab-access");
+      expect(events).toHaveLength(0);
+    } finally {
+      window.removeEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    }
+  });
+
+  it("times out a hung refresh, clears the gate, and allows a later refresh", async () => {
+    const timeoutAbort = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutAbort.signal);
+    try {
+      localStorage.removeItem(AUTH_STORAGE_TOKEN);
+      localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+      let refreshCount = 0;
+      let itemHits = 0;
+      const { calls } = installRefreshFetch((call) => {
+        if (isRefresh(call)) {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            return new Promise<Response>((_, reject) => {
+              call.signal?.addEventListener("abort", () => reject(new Error("refresh aborted")));
+            });
+          }
+          return jsonResponse(REFRESH_BODY);
+        }
+        if (isBuyItems(call)) {
+          itemHits += 1;
+          return call.headers.Authorization === `Bearer ${REFRESH_BODY.accessToken}`
+            ? jsonResponse({ ok: true })
+            : new Response("expired", { status: 401, statusText: "Unauthorized" });
+        }
+        return jsonResponse({});
+      });
+
+      const pending = apiJson("/api/buy/items", { token: "stale" });
+      await tick();
+      expect(calls.filter(isRefresh)).toHaveLength(1);
+      expect(calls.filter(isRefresh)[0]?.signal).toBe(timeoutAbort.signal);
+      expect(timeoutSpy).toHaveBeenCalledWith(8000);
+      expect(itemHits).toBe(1);
+
+      // The hung request is aborted at the refresh timeout, not left to the network.
+      timeoutAbort.abort();
+      await expect(pending).rejects.toThrow("401");
+      expect(itemHits).toBe(1);
+      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBeNull();
+
+      // Gate cleared, so a later 401 refreshes and retries again.
+      await expect(apiJson<{ ok: boolean }>("/api/buy/items", { token: "stale" })).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(refreshCount).toBe(2);
+      expect(itemHits).toBe(3);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it("publishes the rotated pair on the cross-tab channel", async () => {
+    await rotateHere();
+
+    expect(moduleChannel().name).toBe("homebot-auth");
+    expect(moduleChannel().posted).toEqual([
+      { accessToken: "fresh-access", refreshToken: "fresh-refresh" },
+    ]);
+  });
+
+  it("adopts a pair broadcast by another tab and dispatches the local refresh event", () => {
+    // A tab with a session adopts; sign-out clears this key before any broadcast can revive it.
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "existing-refresh");
+    const events: unknown[] = [];
+    const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    try {
+      const otherTab = new crossTab.FakeBroadcastChannel("homebot-auth");
+      otherTab.postMessage({ accessToken: "tab2-access", refreshToken: "tab2-refresh" });
+    } finally {
+      window.removeEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    }
+
+    expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("tab2-access");
+    expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("tab2-refresh");
+    expect(events).toEqual([{ accessToken: "tab2-access", refreshToken: "tab2-refresh" }]);
+  });
+
+  it("ignores a broadcast after sign-out so a peer cannot revive the session", () => {
+    localStorage.setItem(AUTH_STORAGE_TOKEN, "old-access");
+    localStorage.setItem(AUTH_STORAGE_REFRESH, "old-refresh");
+    // Sign-out clears both keys.
+    localStorage.removeItem(AUTH_STORAGE_TOKEN);
+    localStorage.removeItem(AUTH_STORAGE_REFRESH);
+
+    const events: unknown[] = [];
+    const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    try {
+      const otherTab = new crossTab.FakeBroadcastChannel("homebot-auth");
+      otherTab.postMessage({ accessToken: "tab2-access", refreshToken: "tab2-refresh" });
+    } finally {
+      window.removeEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    }
+
+    expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBeNull();
+    expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBeNull();
+    expect(events).toHaveLength(0);
+  });
+
+  it("does not republish when it receives a pair from another tab", async () => {
+    await rotateHere();
+    expect(moduleChannel().posted).toHaveLength(1);
+
+    const otherTab = new crossTab.FakeBroadcastChannel("homebot-auth");
+    otherTab.postMessage({ accessToken: "tab2-access", refreshToken: "tab2-refresh" });
+
+    expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("tab2-access");
+    expect(moduleChannel().posted).toHaveLength(1);
+  });
+
+  it("refreshes without a cross-tab channel when BroadcastChannel is absent", async () => {
+    const globals = globalThis as unknown as { BroadcastChannel?: unknown };
+    const saved = globals.BroadcastChannel;
+    delete globals.BroadcastChannel;
+    try {
+      vi.resetModules();
+      const fresh = await import("./api");
+      const channelsBefore = crossTab.FakeBroadcastChannel.instances.length;
+      localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+      installRefreshFetch((call) => {
+        if (isRefresh(call)) return jsonResponse(REFRESH_BODY);
+        if (isBuyItems(call)) {
+          return call.headers.Authorization === "Bearer stale"
+            ? new Response("expired", { status: 401, statusText: "Unauthorized" })
+            : jsonResponse({ ok: true });
+        }
+        return jsonResponse({});
+      });
+
+      await expect(fresh.apiJson("/api/buy/items", { token: "stale" })).resolves.toMatchObject({
+        ok: true,
+      });
+
+      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("fresh-access");
+      expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("fresh-refresh");
+      expect(crossTab.FakeBroadcastChannel.instances).toHaveLength(channelsBefore);
+    } finally {
+      globals.BroadcastChannel = saved;
+    }
   });
 });

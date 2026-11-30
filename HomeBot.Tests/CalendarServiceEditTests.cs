@@ -182,6 +182,45 @@ public sealed class CalendarServiceEditTests : IDisposable
         Assert.Contains("16:00", item.End);
     }
 
+    [Fact]
+    public void Edit_with_discord_space_form_stores_household_wall_time_not_literal_utc()
+    {
+        Assert.True(TimeZoneResolver.TryFind("Asia/Tokyo", out _));
+        var config = _services.GetRequiredService<ConfigService>();
+        config.Set("timezone", "Asia/Tokyo");
+
+        _calendar.AddItem(
+            "Discord edit",
+            "event",
+            "2026-11-05 00:00",
+            "",
+            false,
+            "",
+            null,
+            "",
+            "",
+            "",
+            "",
+            "Asia/Tokyo");
+
+        var id = QueryLastId();
+
+        // Mirrors CalendarCommands.Edit: resolve the household zone, normalize the raw user string, then EditItem.
+        var tzRaw = config.Get("timezone");
+        var tz = TimeZoneResolver.Resolve(
+            string.IsNullOrWhiteSpace(tzRaw) ? null : tzRaw,
+            TimeZoneResolver.DefaultHouseholdTimeZoneId);
+        var start = CalendarService.NormalizeCalendarUserInputToUtcStorage("2026-11-05 19:00", tz);
+
+        _calendar.EditItem(id, "", start, "", "", "", "", TimeZoneResolver.ToStorageId(tz));
+
+        var item = _calendar.GetItem(id);
+        Assert.NotNull(item);
+        // JST (UTC+9) 19:00 -> 10:00 UTC, not 19:00 treated as stored UTC.
+        Assert.Equal("2026-11-05 10:00", item.Start);
+        Assert.Equal("Asia/Tokyo", item.Timezone);
+    }
+
     private int QueryLastId()
     {
         using var conn = new SqliteConnection($"Data Source={_dbPath}");

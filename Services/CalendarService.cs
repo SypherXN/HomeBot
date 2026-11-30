@@ -417,6 +417,8 @@ public class CalendarService
 
     /// <summary>
     /// Converts API/user input to the UTC wall string stored in <c>StartDateTime</c>/<c>EndDateTime</c>.
+    /// <c>T</c> forms are wall time in <paramref name="eventTz"/>; space forms with minute or second precision are
+    /// already-stored UTC (ICS import writes <c>yyyy-MM-dd HH:mm:ss</c>).
     /// </summary>
     public static string NormalizeCalendarInstantToUtcStorage(string raw, TimeZoneInfo eventTz)
     {
@@ -424,19 +426,55 @@ public class CalendarService
             return utc;
         if (DateTime.TryParseExact(
                 raw,
-                "yyyy-MM-dd HH:mm",
+                new[] { "yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss" },
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
                 out var asUtc))
             return DateTime.SpecifyKind(asUtc, DateTimeKind.Utc).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-        var parsed = DateParser.Parse(raw);
+        var eventNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, eventTz).DateTime;
+        var parsed = DateParser.Parse(raw, eventNow);
         if (parsed.HasValue)
         {
+            // Offset-bearing input (Z / +09:00) parses as an absolute instant, not event-zone wall time.
+            if (parsed.Value.Kind != DateTimeKind.Unspecified)
+            {
+                return DateTime.SpecifyKind(parsed.Value.ToUniversalTime(), DateTimeKind.Utc)
+                    .ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            }
+
             var wall = DateTime.SpecifyKind(parsed.Value, DateTimeKind.Unspecified);
-            return TimeZoneInfo.ConvertTimeToUtc(wall, eventTz).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            return ToUtcStorage(wall, eventTz);
         }
 
         return raw;
+    }
+
+    /// <summary>
+    /// Converts a wall time to UTC, never throwing in a DST spring-forward gap: RFC 5545 keeps the pre-transition
+    /// offset there, so 02:30 in America/Los_Angeles becomes 03:30 local. Ambiguous fall-back times are left to
+    /// <see cref="TimeZoneInfo.ConvertTimeToUtc(DateTime, TimeZoneInfo)"/>.
+    /// </summary>
+    private static string ToUtcStorage(DateTime wall, TimeZoneInfo tz) =>
+        TimeZoneResolver.WallToUtc(wall, tz).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// User-entered create input: space-separated forms (with or without seconds) are wall time, not stored UTC.
+    /// </summary>
+    public static string NormalizeCalendarUserInputToUtcStorage(string raw, TimeZoneInfo eventTz)
+    {
+        if (DateTime.TryParseExact(
+                raw.Trim(),
+                new[] { "yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss" },
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out var wall))
+        {
+            return NormalizeCalendarInstantToUtcStorage(
+                wall.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture),
+                eventTz);
+        }
+
+        return NormalizeCalendarInstantToUtcStorage(raw, eventTz);
     }
 
     /// <summary>

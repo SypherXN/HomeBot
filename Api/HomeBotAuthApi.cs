@@ -216,34 +216,46 @@ public static class HomeBotAuthApi
             var refreshSvc = root.GetRequiredService<WebRefreshTokenService>();
             var auth = root.GetRequiredService<WebAuthService>();
 
-            if (!refreshSvc.TryPeekValid(body.RefreshToken.Trim(), out var u, out var d))
+            var replacement = refreshSvc.TryConsumeAndReplace(body.RefreshToken, out var accountChanged);
+            if (replacement is null)
             {
+                if (accountChanged)
+                    return AccountChanged();
+
                 return Results.Json(
                     new ApiErrorBody("Invalid or expired refresh token.", "refresh_invalid"),
                     statusCode: StatusCodes.Status401Unauthorized);
             }
 
-            var jwt = auth.TryIssueJwtForWebUserByDiscordId(d);
-            if (jwt is null || !string.Equals(jwt.Value.Username, u, StringComparison.OrdinalIgnoreCase))
+            var (newR, rExp, username, discordUserId) = replacement.Value;
+            var issued = false;
+            try
             {
-                refreshSvc.RevokePlain(body.RefreshToken.Trim());
-                return Results.Json(
-                    new ApiErrorBody("Account no longer exists or has changed.", "refresh_user_missing"),
-                    statusCode: StatusCodes.Status401Unauthorized);
+                var jwt = auth.TryIssueJwtForWebUserByDiscordId(discordUserId);
+                if (jwt is not { } session || !string.Equals(session.Username, username, StringComparison.OrdinalIgnoreCase))
+                    return AccountChanged();
+
+                var refreshTtl = (int)Math.Clamp((rExp - DateTimeOffset.UtcNow).TotalSeconds, 1, int.MaxValue);
+                var response = Results.Ok(new WebAuthSessionResponse(
+                    session.AccessToken,
+                    "Bearer",
+                    HomeBotJwtTokens.AccessTokenLifetimeSeconds,
+                    session.Username,
+                    session.DiscordUserId,
+                    newR,
+                    refreshTtl));
+                issued = true;
+                return response;
+            }
+            finally
+            {
+                if (!issued)
+                    refreshSvc.RevokePlain(newR);
             }
 
-            refreshSvc.DeleteByPlain(body.RefreshToken.Trim());
-            var (newR, rExp) = refreshSvc.IssueForUser(jwt.Value.Username, jwt.Value.DiscordUserId);
-            var refreshTtl = (int)Math.Clamp((rExp - DateTimeOffset.UtcNow).TotalSeconds, 1, int.MaxValue);
-
-            return Results.Ok(new WebAuthSessionResponse(
-                jwt.Value.AccessToken,
-                "Bearer",
-                HomeBotJwtTokens.AccessTokenLifetimeSeconds,
-                jwt.Value.Username,
-                jwt.Value.DiscordUserId,
-                newR,
-                refreshTtl));
+            static IResult AccountChanged() => Results.Json(
+                new ApiErrorBody("Account no longer exists or has changed.", "refresh_user_missing"),
+                statusCode: StatusCodes.Status401Unauthorized);
         }).RequireRateLimiting("auth_refresh");
 
         app.MapPost("/api/auth/logout", async (HttpRequest http) =>

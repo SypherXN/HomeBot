@@ -836,22 +836,10 @@ public static class HomeBotApiRegistration
                 householdTz.Id);
 
             string type = string.IsNullOrWhiteSpace(start) ? "task" : "event";
-            string finalStart = start;
-            if (!string.IsNullOrWhiteSpace(start) &&
-                TimeZoneResolver.TryParseWallDateTimeToUtcStorage(start.Trim(), eventTz, out var isoUtc, out _))
-            {
-                finalStart = isoUtc;
-            }
-            else
-            {
-                var parsedStart = DateParser.Parse(start);
-                if (parsedStart.HasValue)
-                {
-                    var wall = DateTime.SpecifyKind(parsedStart.Value, DateTimeKind.Unspecified);
-                    var utc = TimeZoneInfo.ConvertTimeToUtc(wall, eventTz);
-                    finalStart = utc.ToString("yyyy-MM-dd HH:mm");
-                }
-            }
+            // Single shared normalization for both create paths (also the rule EditItem applies to stored values).
+            string finalStart = string.IsNullOrWhiteSpace(start)
+                ? start
+                : CalendarService.NormalizeCalendarUserInputToUtcStorage(start.Trim(), eventTz);
 
             ulong? assignedId = null;
             if (body.AssignToEveryone)
@@ -865,21 +853,9 @@ public static class HomeBotApiRegistration
                 : "";
 
             var endRaw = body.End ?? "";
-            var finalEnd = endRaw;
-            if (!string.IsNullOrWhiteSpace(endRaw))
-            {
-                if (TimeZoneResolver.TryParseWallDateTimeToUtcStorage(endRaw.Trim(), eventTz, out var endUtc, out _))
-                    finalEnd = endUtc;
-                else
-                {
-                    var parsedEnd = DateParser.Parse(endRaw);
-                    if (parsedEnd.HasValue)
-                    {
-                        var wallEnd = DateTime.SpecifyKind(parsedEnd.Value, DateTimeKind.Unspecified);
-                        finalEnd = TimeZoneInfo.ConvertTimeToUtc(wallEnd, eventTz).ToString("yyyy-MM-dd HH:mm");
-                    }
-                }
-            }
+            var finalEnd = string.IsNullOrWhiteSpace(endRaw)
+                ? endRaw
+                : CalendarService.NormalizeCalendarUserInputToUtcStorage(endRaw.Trim(), eventTz);
 
             try
             {

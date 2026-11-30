@@ -87,6 +87,23 @@ public static class TimeZoneResolver
     }
 
     /// <summary>
+    /// Converts a wall time to UTC, never throwing in a DST spring-forward gap: RFC 5545 keeps the pre-transition
+    /// offset there, so 02:30 in America/Los_Angeles becomes 03:30 local.
+    /// </summary>
+    public static DateTime WallToUtc(DateTime wall, TimeZoneInfo tz)
+    {
+        wall = DateTime.SpecifyKind(wall, DateTimeKind.Unspecified);
+        try
+        {
+            return TimeZoneInfo.ConvertTimeToUtc(wall, tz);
+        }
+        catch (ArgumentException)
+        {
+            return wall - tz.GetUtcOffset(wall);
+        }
+    }
+
+    /// <summary>
     /// Parses <c>yyyy-MM-ddTHH:mm</c> as a wall time in <paramref name="tz"/> and returns UTC storage string
     /// <c>yyyy-MM-dd HH:mm</c> (no suffix; treated as UTC when read back).
     /// </summary>
@@ -104,17 +121,8 @@ public static class TimeZoneResolver
                 DateTimeStyles.None,
                 out var wall))
         {
-            try
-            {
-                var utc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(wall, DateTimeKind.Unspecified), tz);
-                utcStorage = utc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
-            }
+            utcStorage = WallToUtc(wall, tz).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            return true;
         }
 
         return false;

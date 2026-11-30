@@ -51,50 +51,32 @@ public partial class BudgetService
         int? accountId = null)
     {
         var m = NormalizeMonth(month);
-        var all = LoadAllTransactions();
-        IEnumerable<BudgetTransactionListItemModel> q = all;
         _ = scope;
-
-        q = q.Where(t => MonthContainsDate(m, t.TransactionDate));
-
-        if (spentByUserId.HasValue && spentByUserId.Value != 0)
-            q = q.Where(t => t.SpentByUserId == spentByUserId.Value || t.Splits.Any(s => s.SpentByUserId == spentByUserId));
-
-        if (categoryId.HasValue)
-            q = q.Where(t => t.CategoryId == categoryId || t.Splits.Any(s => s.CategoryId == categoryId));
-
-        if (!string.IsNullOrWhiteSpace(merchant))
-            q = q.Where(t => (t.Merchant ?? "").Contains(merchant, StringComparison.OrdinalIgnoreCase));
-
-        if (!string.IsNullOrWhiteSpace(noteContains))
-            q = q.Where(t => (t.Note ?? "").Contains(noteContains, StringComparison.OrdinalIgnoreCase));
-
-        if (amountMin.HasValue)
-            q = q.Where(t => EffectiveAmount(t) >= amountMin.Value);
-
-        if (amountMax.HasValue)
-            q = q.Where(t => EffectiveAmount(t) <= amountMax.Value);
-
-        if (!string.IsNullOrWhiteSpace(tag))
-            q = q.Where(t => t.Tags.Any(x => x.Equals(tag, StringComparison.OrdinalIgnoreCase)));
-
-        if (accountId.HasValue)
-            q = q.Where(t => t.AccountId == accountId || t.TransferToAccountId == accountId);
-
-        var list = q.OrderByDescending(t => t.TransactionDate).ThenByDescending(t => t.Id).ToList();
 
         using var conn = _db.GetConnection();
         conn.Open();
-        var pageSize = GetPageSize(conn);
-        var paged = list.Skip(page * pageSize).Take(pageSize).ToList();
+        RegisterLedgerFunctions(conn);
+
+        // One deferred read transaction: page size, count, page rows, children and share
+        // summaries all come from the same snapshot.
+        using var tx = conn.BeginTransaction(deferred: true);
+
+        var filter = BuildTransactionFilter(
+            m, spentByUserId, categoryId, merchant, noteContains, amountMin, amountMax, tag, accountId);
+
+        var total = CountTransactions(conn, tx, filter);
+        var pageSize = GetPageSize(conn, tx);
+        var items = LoadTransactionPage(conn, tx, filter, pageSize, page * pageSize);
+        HydrateTransactionChildren(conn, tx, items);
+        AttachShareSummariesScoped(conn, tx, items);
 
         return new PagedResult<BudgetTransactionListItemModel>
         {
-            Items = paged,
+            Items = items,
             Page = page,
             PageSize = pageSize,
-            TotalCount = list.Count,
-            HasNext = list.Count > (page + 1) * pageSize,
+            TotalCount = total,
+            HasNext = total > (page + 1) * pageSize,
             HasPrev = page > 0
         };
     }
@@ -102,24 +84,276 @@ public partial class BudgetService
     /// <summary>Zero-based ledger page for a transaction in its month (default filters).</summary>
     public int FindTransactionPage(int transactionId, string? month = null)
     {
-        var tx = GetTransactionById(transactionId);
-        if (tx == null) return 0;
-        var m = NormalizeMonth(month ?? tx.TransactionDate);
-        var list = LoadAllTransactions()
-            .Where(t => MonthContainsDate(m, t.TransactionDate))
-            .OrderByDescending(t => t.TransactionDate)
-            .ThenByDescending(t => t.Id)
-            .ToList();
-        var index = list.FindIndex(t => t.Id == transactionId);
-        if (index < 0) return 0;
         using var conn = _db.GetConnection();
         conn.Open();
-        var pageSize = GetPageSize(conn);
-        return index / pageSize;
+        RegisterLedgerFunctions(conn);
+        using var tx = conn.BeginTransaction(deferred: true);
+
+        var row = LoadTransactionRow(conn, tx, transactionId);
+        if (row == null) return 0;
+        var m = NormalizeMonth(month ?? row.TransactionDate);
+        if (!MonthContainsDate(m, row.TransactionDate)) return 0;
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            SELECT COUNT(*)
+            FROM BudgetTransactions t
+            WHERE budget_month_contains(t.TransactionDate, $month)
+              AND (t.TransactionDate COLLATE budget_culture > $date
+                   OR (t.TransactionDate COLLATE budget_culture = $date AND t.Id > $id))";
+        cmd.Parameters.AddWithValue("$month", m);
+        cmd.Parameters.AddWithValue("$date", row.TransactionDate);
+        cmd.Parameters.AddWithValue("$id", transactionId);
+        var preceding = Convert.ToInt32(cmd.ExecuteScalar());
+        var pageSize = GetPageSize(conn, tx);
+        return preceding / pageSize;
     }
 
-    private static double EffectiveAmount(BudgetTransactionListItemModel t) =>
-        t.Splits.Count > 0 ? t.Splits.Sum(s => s.Amount) : t.Amount;
+    private sealed record TransactionFilter(string WhereSql, List<(string Name, object Value)> Parameters);
+
+    /// <summary>
+    /// Split amounts win over the parent amount; aggregate input is explicitly split-id ordered
+    /// to match the order LINQ Sum uses when it loads splits.
+    /// </summary>
+    private const string EffectiveAmountSql = @"
+        CASE WHEN EXISTS (SELECT 1 FROM BudgetTransactionSplits s WHERE s.TransactionId = t.Id)
+             THEN (SELECT budget_seq_sum(s.Amount ORDER BY s.Id) FROM BudgetTransactionSplits s WHERE s.TransactionId = t.Id)
+             ELSE t.Amount END";
+
+    private const string TransactionSelectSql = @"
+            SELECT t.Id, t.Type, t.Amount, t.AmountInput, t.CategoryId, t.SpentByUserId, t.AccountId,
+                   t.TransferToAccountId, t.Note, t.ReceiptUrl, t.Merchant, t.TransactionDate, t.ClearedAt, t.IsPending,
+                   t.Currency, t.ExchangeRateToHome,
+                   c.Name, t.TransferToAmount
+            FROM BudgetTransactions t
+            LEFT JOIN BudgetCategories c ON c.Id = t.CategoryId";
+
+    /// <summary>
+    /// Connection-local helpers so year-month/date and case-insensitive matching keep the
+    /// exact semantics of the old in-memory LINQ filters.
+    /// </summary>
+    private void RegisterLedgerFunctions(SqliteConnection conn)
+    {
+        conn.CreateFunction("budget_month_contains",
+            (string? transactionDate, string? month) =>
+                transactionDate != null && month != null && MonthContainsDate(month, transactionDate),
+            isDeterministic: true);
+        conn.CreateFunction("budget_ordinal_icontains",
+            (string? haystack, string? needle) =>
+                haystack != null && needle != null && haystack.Contains(needle, StringComparison.OrdinalIgnoreCase),
+            isDeterministic: true);
+        conn.CreateFunction("budget_ordinal_iequals",
+            (string? left, string? right) =>
+                left != null && right != null && left.Equals(right, StringComparison.OrdinalIgnoreCase),
+            isDeterministic: true);
+        // Sequential double addition, matching Enumerable.Sum (no compensation, no rounding).
+        conn.CreateAggregate("budget_seq_sum", 0.0, (double acc, double value) => acc + value, isDeterministic: true);
+        // .NET OrderBy on strings uses the current culture; keep that ordering for paging and rank.
+        conn.CreateCollation("budget_culture", (x, y) => string.Compare(x, y, StringComparison.CurrentCulture));
+    }
+
+    private static TransactionFilter BuildTransactionFilter(
+        string month,
+        ulong? spentByUserId,
+        int? categoryId,
+        string? merchant,
+        string? noteContains,
+        double? amountMin,
+        double? amountMax,
+        string? tag,
+        int? accountId)
+    {
+        var where = new List<string> { "budget_month_contains(t.TransactionDate, $month)" };
+        var parameters = new List<(string, object)> { ("$month", month) };
+
+        if (spentByUserId.HasValue && spentByUserId.Value != 0)
+        {
+            where.Add("(t.SpentByUserId = $user OR EXISTS (SELECT 1 FROM BudgetTransactionSplits s WHERE s.TransactionId = t.Id AND s.SpentByUserId = $user))");
+            parameters.Add(("$user", (long)spentByUserId.Value));
+        }
+
+        if (categoryId.HasValue)
+        {
+            where.Add("(t.CategoryId = $categoryId OR EXISTS (SELECT 1 FROM BudgetTransactionSplits s WHERE s.TransactionId = t.Id AND s.CategoryId = $categoryId))");
+            parameters.Add(("$categoryId", categoryId.Value));
+        }
+
+        if (!string.IsNullOrWhiteSpace(merchant))
+        {
+            where.Add("budget_ordinal_icontains(t.Merchant, $merchant)");
+            parameters.Add(("$merchant", merchant));
+        }
+
+        if (!string.IsNullOrWhiteSpace(noteContains))
+        {
+            where.Add("budget_ordinal_icontains(t.Note, $noteContains)");
+            parameters.Add(("$noteContains", noteContains));
+        }
+
+        if (amountMin.HasValue)
+        {
+            where.Add($"{EffectiveAmountSql} >= $amountMin");
+            parameters.Add(("$amountMin", amountMin.Value));
+        }
+
+        if (amountMax.HasValue)
+        {
+            where.Add($"{EffectiveAmountSql} <= $amountMax");
+            parameters.Add(("$amountMax", amountMax.Value));
+        }
+
+        if (!string.IsNullOrWhiteSpace(tag))
+        {
+            where.Add(@"
+                EXISTS (SELECT 1
+                        FROM BudgetTransactionTags tt
+                        JOIN BudgetTags tg ON tg.Id = tt.TagId
+                        WHERE tt.TransactionId = t.Id AND budget_ordinal_iequals(tg.Name, $tag))");
+            parameters.Add(("$tag", tag));
+        }
+
+        if (accountId.HasValue)
+        {
+            where.Add("(t.AccountId = $accountId OR t.TransferToAccountId = $accountId)");
+            parameters.Add(("$accountId", accountId.Value));
+        }
+
+        return new TransactionFilter(string.Join(" AND ", where), parameters);
+    }
+
+    private static int CountTransactions(SqliteConnection conn, SqliteTransaction tx, TransactionFilter filter)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT COUNT(*) FROM BudgetTransactions t WHERE {filter.WhereSql}";
+        BindFilterParameters(cmd, filter);
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    private static List<BudgetTransactionListItemModel> LoadTransactionPage(
+        SqliteConnection conn, SqliteTransaction tx, TransactionFilter filter, int pageSize, int offset)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $@"
+            {TransactionSelectSql}
+            WHERE {filter.WhereSql}
+            ORDER BY t.TransactionDate COLLATE budget_culture DESC, t.Id DESC
+            LIMIT $page_size OFFSET $offset";
+        BindFilterParameters(cmd, filter);
+        cmd.Parameters.AddWithValue("$page_size", pageSize);
+        cmd.Parameters.AddWithValue("$offset", offset);
+
+        var list = new List<BudgetTransactionListItemModel>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(ReadTransaction(reader));
+        return list;
+    }
+
+    private static void BindFilterParameters(SqliteCommand cmd, TransactionFilter filter)
+    {
+        foreach (var (name, value) in filter.Parameters)
+            cmd.Parameters.AddWithValue(name, value);
+    }
+
+    private static BudgetTransactionListItemModel ReadTransaction(SqliteDataReader reader)
+    {
+        var spentBy = (ulong)reader.GetInt64(5);
+        return new BudgetTransactionListItemModel
+        {
+            Id = reader.GetInt32(0),
+            Type = reader.GetString(1),
+            Amount = reader.GetDouble(2),
+            AmountInput = reader.IsDBNull(3) ? null : reader.GetString(3),
+            CategoryId = reader.IsDBNull(4) ? null : reader.GetInt32(4),
+            SpentByUserId = spentBy,
+            SpentByMemberLabel = HouseholdIdentity.MemberLabel(spentBy),
+            AccountId = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+            TransferToAccountId = reader.IsDBNull(7) ? null : reader.GetInt32(7),
+            Note = reader.IsDBNull(8) ? null : reader.GetString(8),
+            ReceiptUrl = reader.IsDBNull(9) ? null : reader.GetString(9),
+            Merchant = reader.IsDBNull(10) ? null : reader.GetString(10),
+            TransactionDate = reader.GetString(11),
+            ClearedAt = reader.IsDBNull(12) ? null : reader.GetString(12),
+            IsPending = reader.GetInt64(13) != 0,
+            Currency = reader.GetString(14),
+            ExchangeRateToHome = reader.GetDouble(15),
+            CategoryName = reader.IsDBNull(16) ? null : reader.GetString(16),
+            TransferToAmount = reader.IsDBNull(17) ? null : reader.GetDouble(17)
+        };
+    }
+
+    private static BudgetTransactionListItemModel? LoadTransactionRow(
+        SqliteConnection conn, SqliteTransaction? tx, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = TransactionSelectSql + " WHERE t.Id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadTransaction(reader) : null;
+    }
+
+    /// <summary>Page-only child hydration: two batched queries instead of two per row.</summary>
+    private static void HydrateTransactionChildren(
+        SqliteConnection conn, SqliteTransaction? tx, List<BudgetTransactionListItemModel> list)
+    {
+        if (list.Count == 0)
+            return;
+
+        var ids = list.Select(t => t.Id).ToList();
+        var byId = list.ToDictionary(t => t.Id);
+        var idList = string.Join(",", Enumerable.Range(0, ids.Count).Select(i => $"$id{i}"));
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = $@"
+                SELECT TransactionId, Id, CategoryId, SpentByUserId, Amount
+                FROM BudgetTransactionSplits
+                WHERE TransactionId IN ({idList})
+                ORDER BY Id";
+            BindIds(cmd, ids);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!byId.TryGetValue(reader.GetInt32(0), out var t)) continue;
+                t.Splits.Add(new BudgetTransactionSplitModel
+                {
+                    Id = reader.GetInt32(1),
+                    CategoryId = reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                    SpentByUserId = reader.IsDBNull(3) ? null : (ulong)reader.GetInt64(3),
+                    Amount = reader.GetDouble(4)
+                });
+            }
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = $@"
+                SELECT tt.TransactionId, tg.Name
+                FROM BudgetTransactionTags tt
+                JOIN BudgetTags tg ON tg.Id = tt.TagId
+                WHERE tt.TransactionId IN ({idList})
+                ORDER BY tt.TransactionId, tt.TagId";
+            BindIds(cmd, ids);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (byId.TryGetValue(reader.GetInt32(0), out var t))
+                    t.Tags.Add(reader.GetString(1));
+            }
+        }
+    }
+
+    private static void BindIds(SqliteCommand cmd, List<int> ids)
+    {
+        for (var i = 0; i < ids.Count; i++)
+            cmd.Parameters.AddWithValue($"$id{i}", ids[i]);
+    }
 
     /// <summary>Identical web submits with no idempotency key (a double click on an older page) collapse for this long.</summary>
     private const int AccidentalDuplicateSeconds = 8;
@@ -745,54 +979,32 @@ public partial class BudgetService
 
     public BudgetTransactionListItemModel? GetTransactionById(int id)
     {
-        return LoadAllTransactions().FirstOrDefault(t => t.Id == id);
+        using var conn = _db.GetConnection();
+        conn.Open();
+        using var tx = conn.BeginTransaction(deferred: true);
+        var row = LoadTransactionRow(conn, tx, id);
+        if (row == null) return null;
+
+        var list = new List<BudgetTransactionListItemModel> { row };
+        HydrateTransactionChildren(conn, tx, list);
+        AttachShareSummariesScoped(conn, tx, list);
+        return row;
     }
 
+    /// <summary>Full history for reporting/export; ledger pages use the paged query above.</summary>
     private List<BudgetTransactionListItemModel> LoadAllTransactions()
     {
         using var conn = _db.GetConnection();
         conn.Open();
-        var categories = GetCategories().ToDictionary(c => c.Id);
 
         var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            SELECT t.Id, t.Type, t.Amount, t.AmountInput, t.CategoryId, t.SpentByUserId, t.AccountId,
-                   t.TransferToAccountId, t.Note, t.ReceiptUrl, t.Merchant, t.TransactionDate, t.ClearedAt, t.IsPending,
-                   t.Currency, t.ExchangeRateToHome,
-                   c.Name, t.TransferToAmount
-            FROM BudgetTransactions t
-            LEFT JOIN BudgetCategories c ON c.Id = t.CategoryId
-            ORDER BY t.Id DESC";
+        cmd.CommandText = TransactionSelectSql + " ORDER BY t.Id DESC";
 
         var list = new List<BudgetTransactionListItemModel>();
         using (var reader = cmd.ExecuteReader())
         {
             while (reader.Read())
-            {
-                var spentBy = (ulong)reader.GetInt64(5);
-                list.Add(new BudgetTransactionListItemModel
-                {
-                    Id = reader.GetInt32(0),
-                    Type = reader.GetString(1),
-                    Amount = reader.GetDouble(2),
-                    AmountInput = reader.IsDBNull(3) ? null : reader.GetString(3),
-                    CategoryId = reader.IsDBNull(4) ? null : reader.GetInt32(4),
-                    SpentByUserId = spentBy,
-                    SpentByMemberLabel = HouseholdIdentity.MemberLabel(spentBy),
-                    AccountId = reader.IsDBNull(6) ? null : reader.GetInt32(6),
-                    TransferToAccountId = reader.IsDBNull(7) ? null : reader.GetInt32(7),
-                    Note = reader.IsDBNull(8) ? null : reader.GetString(8),
-                    ReceiptUrl = reader.IsDBNull(9) ? null : reader.GetString(9),
-                    Merchant = reader.IsDBNull(10) ? null : reader.GetString(10),
-                    TransactionDate = reader.GetString(11),
-                    ClearedAt = reader.IsDBNull(12) ? null : reader.GetString(12),
-                    IsPending = reader.GetInt64(13) != 0,
-                    Currency = reader.GetString(14),
-                    ExchangeRateToHome = reader.GetDouble(15),
-                    CategoryName = reader.IsDBNull(16) ? null : reader.GetString(16),
-                    TransferToAmount = reader.IsDBNull(17) ? null : reader.GetDouble(17)
-                });
-            }
+                list.Add(ReadTransaction(reader));
         }
 
         foreach (var t in list)

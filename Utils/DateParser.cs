@@ -7,25 +7,29 @@ using System.Text.RegularExpressions;
 public static class DateParser
 {
     /// <summary>
-    /// Parses a supported date expression into local DateTime.
+    /// Parses a supported date expression into local DateTime. When <paramref name="now"/> is supplied, relative
+    /// phrases resolve against that wall clock and the result is <see cref="DateTimeKind.Unspecified"/>, since the
+    /// caller already knows the zone.
     /// </summary>
-    public static DateTime? Parse(string input)
+    public static DateTime? Parse(string input, DateTime? now = null)
     {
         if (string.IsNullOrWhiteSpace(input))
             return null;
 
         input = input.Trim().ToLower();
-        var now = DateTime.Now;
+        var reference = now.HasValue
+            ? DateTime.SpecifyKind(now.Value, DateTimeKind.Unspecified)
+            : DateTime.Now;
 
         // --- today ---
         if (input == "today")
-            return now.Date;
+            return reference.Date;
 
         // --- tomorrow ---
         if (input.StartsWith("tomorrow"))
         {
             var time = ExtractTime(input);
-            return now.Date.AddDays(1).Add(time);
+            return reference.Date.AddDays(1).Add(time);
         }
 
         // --- in X hours ---
@@ -33,7 +37,7 @@ public static class DateParser
         if (hoursMatch.Success)
         {
             int hours = int.Parse(hoursMatch.Groups[1].Value);
-            return now.AddHours(hours);
+            return reference.AddHours(hours);
         }
 
         // --- in X minutes ---
@@ -41,7 +45,7 @@ public static class DateParser
         if (minMatch.Success)
         {
             int mins = int.Parse(minMatch.Groups[1].Value);
-            return now.AddMinutes(mins);
+            return reference.AddMinutes(mins);
         }
 
         // --- next weekday ---
@@ -60,10 +64,10 @@ public static class DateParser
         {
             if (input.Contains(day.Key))
             {
-                int daysToAdd = ((int)day.Value - (int)now.DayOfWeek + 7) % 7;
+                int daysToAdd = ((int)day.Value - (int)reference.DayOfWeek + 7) % 7;
                 if (daysToAdd == 0) daysToAdd = 7;
 
-                var date = now.Date.AddDays(daysToAdd);
+                var date = reference.Date.AddDays(daysToAdd);
                 var time = ExtractTime(input);
 
                 return date.Add(time);

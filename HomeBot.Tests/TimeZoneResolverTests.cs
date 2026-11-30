@@ -44,6 +44,18 @@ public class TimeZoneResolverTests
     }
 
     [Fact]
+    public void TryParseWallDateTimeToUtcStorage_spring_forward_gap_uses_pre_transition_offset()
+    {
+        if (!TimeZoneResolver.TryFind("America/Los_Angeles", out var tz))
+            return;
+
+        // 02:30 on 2026-03-08 does not exist in Los Angeles; RFC 5545 keeps the pre-transition -08:00 offset,
+        // so the ISO wall form must resolve to 10:30Z rather than be rejected.
+        Assert.True(TimeZoneResolver.TryParseWallDateTimeToUtcStorage("2026-03-08T02:30", tz, out var stored, out _));
+        Assert.Equal("2026-03-08 10:30", stored);
+    }
+
+    [Fact]
     public void TryFind_Pacific_Standard_Time_resolves_when_supported()
     {
         if (!TimeZoneResolver.TryFind("Pacific Standard Time", out var tz))

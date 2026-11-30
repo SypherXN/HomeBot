@@ -95,23 +95,70 @@ public class UndoService
     /// </summary>
     public UndoApplyResult ApplyLastUndo(ulong userId)
     {
-        var action = GetLastAction(userId);
+        // One connection, one IMMEDIATE transaction: the history row is selected, reversed
+        // and deleted by its own Id inside the same write transaction. A second undo (or any
+        // other writer) therefore cannot slip between selection and deletion, and a failure
+        // anywhere — including the history delete — rolls the reversal back instead of
+        // reversing data while leaving (or losing) a mismatched history row.
+        using var conn = _db.GetConnection();
+        SqliteTransaction? tx = null;
+
+        try
+        {
+            conn.Open();
+            tx = conn.BeginTransaction(deferred: false);
+
+            var result = ReverseLastAction(conn, tx, userId);
+
+            if (!result.IsSuccess)
+            {
+                RollBackQuietly(tx);
+                return result;
+            }
+
+            tx.Commit();
+            return result;
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6) // SQLITE_BUSY / SQLITE_LOCKED
+        {
+            RollBackQuietly(tx);
+            return UndoApplyResult.Fail("❌ Database is busy, please try again.");
+        }
+        catch (Exception)
+        {
+            RollBackQuietly(tx);
+            return UndoApplyResult.Fail("❌ Undo failed.");
+        }
+        finally
+        {
+            // A cleanup error must not replace the structured result chosen above.
+            try { tx?.Dispose(); } catch (Exception) { }
+        }
+    }
+
+    /// <summary>
+    /// Selects the user's latest history row inside <paramref name="tx"/>, reverses it and
+    /// deletes that exact row. The caller commits only when this returns success.
+    /// </summary>
+    private static UndoApplyResult ReverseLastAction(SqliteConnection conn, SqliteTransaction tx, ulong userId)
+    {
+        var action = GetLastActionRow(conn, tx, userId);
 
         if (action == null)
             return UndoApplyResult.NothingToUndo();
 
-        var (type, entityRaw, id, data) = action.Value;
+        var (logId, type, entityRaw, id, data) = action.Value;
         var entity = entityRaw.Trim().ToLower();
         var applied = false;
 
-        // Do not call DeleteLastAction while this connection is open — a second
-        // connection to the same SQLite file can deadlock under default locking.
-        using (var conn = _db.GetConnection())
+        // Every statement below must enlist in the outer transaction.
+        SqliteCommand NewCommand()
         {
-            conn.Open();
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            return cmd;
+        }
 
-            try
-            {
             if (entity == "buy")
             {
                 if (type == "delete")
@@ -121,7 +168,7 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore buy item.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO BuyItems
                         (Id, Name, Quantity, Store, AssignedTo, Tags, Notes, CreatedBy, PurchasedBy, Status)
@@ -156,7 +203,7 @@ public class UndoService
                 }
                 else if (type == "complete")
                 {
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         UPDATE BuyItems 
                         SET Status = 'active', PurchasedBy = NULL 
@@ -176,7 +223,7 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore item.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO WishlistItems 
                         (Id, Name, Owner, Price, Link, Description, Notes, Priority, Tags, PurchasedBy, Status)
@@ -208,7 +255,7 @@ public class UndoService
                     if (previous == null)
                         return UndoApplyResult.Fail("❌ Failed to undo complete.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         UPDATE WishlistItems 
                         SET Status = $status, PurchasedBy = $purchasedBy 
@@ -235,7 +282,7 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore transaction.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO Transactions 
                         (Id, Name, Description, Notes, Amount, AmountInput, PaidBy, OwedBy, Type, CreatedAt)
@@ -256,7 +303,7 @@ public class UndoService
                 }
                 else if (type == "create")
                 {
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = "DELETE FROM Transactions WHERE Id = $id";
                     cmd.Parameters.AddWithValue("$id", id);
 
@@ -272,11 +319,9 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore budget transaction.");
 
-                    using var tx = conn.BeginTransaction();
-                    var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
+                    var defaultAccountId = ResolveDefaultAccountId(conn, tx);
 
-                    var cmd = conn.CreateCommand();
-                    cmd.Transaction = tx;
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO BudgetTransactions
                         (Id, Type, Amount, AmountInput, CategoryId, SpentByUserId, AccountId, TransferToAccountId,
@@ -303,32 +348,20 @@ public class UndoService
                     cmd.ExecuteNonQuery();
 
                     BudgetAccountBalance.ApplyTransaction(conn, tx, item, defaultAccountId);
-                    tx.Commit();
                     applied = true;
                 }
                 else if (type == "create")
                 {
-                    if (BudgetAccountBalance.TryLoadTransaction(conn, id, out var existing))
+                    if (BudgetAccountBalance.TryLoadTransaction(conn, id, out var existing, tx))
                     {
-                        using var tx = conn.BeginTransaction();
-                        var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
+                        var defaultAccountId = ResolveDefaultAccountId(conn, tx);
                         BudgetAccountBalance.RevertTransaction(conn, tx, existing, defaultAccountId);
-
-                        var cmd = conn.CreateCommand();
-                        cmd.Transaction = tx;
-                        cmd.CommandText = "DELETE FROM BudgetTransactions WHERE Id = $id";
-                        cmd.Parameters.AddWithValue("$id", id);
-                        cmd.ExecuteNonQuery();
-                        tx.Commit();
-                    }
-                    else
-                    {
-                        var cmd = conn.CreateCommand();
-                        cmd.CommandText = "DELETE FROM BudgetTransactions WHERE Id = $id";
-                        cmd.Parameters.AddWithValue("$id", id);
-                        cmd.ExecuteNonQuery();
                     }
 
+                    var cmd = NewCommand();
+                    cmd.CommandText = "DELETE FROM BudgetTransactions WHERE Id = $id";
+                    cmd.Parameters.AddWithValue("$id", id);
+                    cmd.ExecuteNonQuery();
                     applied = true;
                 }
             }
@@ -340,7 +373,7 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore calendar item.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO CalendarItems
                         (Id, Title, Type, StartDateTime, EndDateTime, AllDay, AssignedTo, Description, Notes, Link, ReminderOffset, Recurrence, Timezone, Status)
@@ -375,7 +408,7 @@ public class UndoService
                     if (prev == null)
                         return UndoApplyResult.Fail("❌ Failed to undo calendar complete.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         UPDATE CalendarItems
                         SET Status = $status
@@ -392,7 +425,7 @@ public class UndoService
             {
                 if (type == "create")
                 {
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = "DELETE FROM CalendarRecurrenceExceptions WHERE Id = $id";
                     cmd.Parameters.AddWithValue("$id", id);
                     cmd.ExecuteNonQuery();
@@ -404,7 +437,7 @@ public class UndoService
                     if (prev == null)
                         return UndoApplyResult.Fail("❌ Failed to undo recurrence exception change.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         UPDATE CalendarRecurrenceExceptions
                         SET CalendarItemId = $cid,
@@ -438,7 +471,7 @@ public class UndoService
                     if (prev == null)
                         return UndoApplyResult.Fail("❌ Failed to restore recurrence exception.");
 
-                    var cmd = conn.CreateCommand();
+                    var cmd = NewCommand();
                     cmd.CommandText = @"
                         INSERT INTO CalendarRecurrenceExceptions
                         (Id, CalendarItemId, InstanceStartUtc, ExceptionKind, OverrideTitle, OverrideDescription, OverrideNotes, OverrideLink,
@@ -460,16 +493,81 @@ public class UndoService
                 }
             }
 
-                if (!applied)
-                    return UndoApplyResult.Fail("❌ Nothing to undo for that action.");
-            }
-            catch (Exception)
-            {
-                return UndoApplyResult.Fail("❌ Undo failed.");
-            }
+        if (!applied)
+            return UndoApplyResult.Fail("❌ Nothing to undo for that action.");
+
+        // Consume the exact row that was reversed, still inside the same transaction.
+        var delete = NewCommand();
+        delete.CommandText = "DELETE FROM ActionLog WHERE Id = $id";
+        delete.Parameters.AddWithValue("$id", logId);
+        if (delete.ExecuteNonQuery() != 1)
+            return UndoApplyResult.Fail("❌ Undo failed.");
+
+        return UndoApplyResult.Ok();
+    }
+
+    /// <summary>
+    /// Reads the user's latest history row (including its Id) on an already-open transaction.
+    /// </summary>
+    private static (int logId, string actionType, string entityType, int entityId, string data)? GetLastActionRow(
+        SqliteConnection conn, SqliteTransaction tx, ulong userId)
+    {
+        var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            SELECT Id, ActionType, EntityType, EntityId, Data
+            FROM ActionLog
+            WHERE UserId = $userId
+            ORDER BY Id DESC
+            LIMIT 1";
+
+        cmd.Parameters.AddWithValue("$userId", (long)userId);
+
+        using var reader = cmd.ExecuteReader();
+
+        if (!reader.Read())
+            return null;
+
+        return (
+            reader.GetInt32(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetInt32(3),
+            reader.GetString(4)
+        );
+    }
+
+    /// <summary>
+    /// Transaction-enlisting copy of <see cref="BudgetAccountBalance.ResolveDefaultAccountId"/>;
+    /// the shared helper does not take a transaction.
+    /// </summary>
+    private static int ResolveDefaultAccountId(SqliteConnection conn, SqliteTransaction tx)
+    {
+        var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT Id FROM BudgetAccounts WHERE IsActive=1 ORDER BY Id LIMIT 1";
+        var v = cmd.ExecuteScalar();
+        if (v == null)
+        {
+            cmd.CommandText = "SELECT Id FROM BudgetAccounts ORDER BY Id LIMIT 1";
+            v = cmd.ExecuteScalar();
         }
 
-        DeleteLastAction(userId);
-        return UndoApplyResult.Ok();
+        return v == null ? 1 : Convert.ToInt32(v);
+    }
+
+    /// <summary>
+    /// Rolls back without letting a cleanup error escape and replace the failure being reported.
+    /// </summary>
+    private static void RollBackQuietly(SqliteTransaction? tx)
+    {
+        try
+        {
+            tx?.Rollback();
+        }
+        catch (Exception)
+        {
+            // Nothing useful left to do; Dispose still releases the transaction.
+        }
     }
 }

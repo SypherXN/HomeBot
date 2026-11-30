@@ -38,9 +38,10 @@ public partial class BudgetService
         }
     }
 
-    private int GetPageSize(SqliteConnection conn)
+    private int GetPageSize(SqliteConnection conn, SqliteTransaction? tx = null)
     {
         var configCmd = conn.CreateCommand();
+        configCmd.Transaction = tx;
         configCmd.CommandText = "SELECT Value FROM Settings WHERE Key = 'page_size'";
         var result = configCmd.ExecuteScalar();
         if (result != null && int.TryParse(result.ToString(), out int parsed) && parsed > 0)

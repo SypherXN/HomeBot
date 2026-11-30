@@ -346,6 +346,84 @@ public sealed class ApiMutationTests : IDisposable
     }
 
     [Fact]
+    public async Task Calendar_create_iso_wall_time_stores_household_utc()
+    {
+        Assert.True(TimeZoneResolver.TryFind("America/Los_Angeles", out _));
+
+        _services.GetRequiredService<ConfigService>().Set("timezone", "America/Los_Angeles");
+
+        var post = await _client.PostAsJsonAsync(
+            "/api/calendar/items",
+            new
+            {
+                title = "ApiTzCreate",
+                start = "2026-10-20T19:00",
+                end = "2026-10-20T21:00",
+                allDay = false,
+                assignToEveryone = false,
+            });
+
+        Assert.True(
+            post.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created,
+            await post.Content.ReadAsStringAsync());
+
+        var list = await _client.GetFromJsonAsync<JsonElement>("/api/calendar/items?page=0");
+        int id = 0;
+        foreach (var el in list.GetProperty("items").EnumerateArray())
+        {
+            if (el.GetProperty("title").GetString() == "ApiTzCreate")
+            {
+                id = el.GetProperty("id").GetInt32();
+                break;
+            }
+        }
+
+        Assert.NotEqual(0, id);
+
+        var detail = await _client.GetFromJsonAsync<JsonElement>($"/api/calendar/items/{id}");
+        // No per-event timezone: 2026-10-20 is PDT (UTC-7), so 19:00/21:00 wall -> 02:00/04:00 UTC next day.
+        Assert.Equal("2026-10-21 02:00", detail.GetProperty("start").GetString());
+        Assert.Equal("2026-10-21 04:00", detail.GetProperty("end").GetString());
+
+        await _client.DeleteAsync($"/api/calendar/items/{id}?actorUserId={Actor}");
+    }
+
+    [Fact]
+    public async Task Calendar_create_space_form_is_household_wall_time()
+    {
+        Assert.True(TimeZoneResolver.TryFind("Asia/Tokyo", out _));
+
+        _services.GetRequiredService<ConfigService>().Set("timezone", "Asia/Tokyo");
+
+        var post = await _client.PostAsJsonAsync(
+            "/api/calendar/items",
+            new { title = "ApiTzCreateSpace", start = "2026-11-05 19:00", allDay = false, assignToEveryone = false });
+
+        Assert.True(
+            post.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created,
+            await post.Content.ReadAsStringAsync());
+
+        var list = await _client.GetFromJsonAsync<JsonElement>("/api/calendar/items?page=0");
+        int id = 0;
+        foreach (var el in list.GetProperty("items").EnumerateArray())
+        {
+            if (el.GetProperty("title").GetString() == "ApiTzCreateSpace")
+            {
+                id = el.GetProperty("id").GetInt32();
+                break;
+            }
+        }
+
+        Assert.NotEqual(0, id);
+
+        var detail = await _client.GetFromJsonAsync<JsonElement>($"/api/calendar/items/{id}");
+        // Space form is wall time: JST (UTC+9) 19:00 -> 10:00 UTC, not treated as stored UTC.
+        Assert.Equal("2026-11-05 10:00", detail.GetProperty("start").GetString());
+
+        await _client.DeleteAsync($"/api/calendar/items/{id}?actorUserId={Actor}");
+    }
+
+    [Fact]
     public async Task Calendar_daily_omit_instance_hides_from_range()
     {
         _services.GetRequiredService<ConfigService>().Set("timezone", "UTC");

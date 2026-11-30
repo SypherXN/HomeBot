@@ -47,6 +47,7 @@ import { useHorizontalSwipe } from "../hooks/useHorizontalSwipe";
 import { useSearchHighlightId } from "../lib/searchHighlight";
 import { validActorId } from "../lib/validation";
 import { defaultEndTimeForSlot, minutesToHm } from "../lib/calendarDefaults";
+import { utcIsoZToWallStorage } from "../lib/calendarWall";
 import { everyoneLayer, layerForAssignee } from "../lib/personLayers";
 import { useUndoToast } from "../hooks/useUndoToast";
 import AddItemModal from "../calendar/AddItemModal";
@@ -1099,12 +1100,6 @@ function wallMinutesToUtcIsoZ(ymd: string, minutes: number, zone: string): strin
   const dt = DateTime.fromISO(`${ymd}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00`, { zone });
   if (!dt.isValid) return null;
   return dt.toUTC().toFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
-}
-
-/** Convert a UTC ISO Z string to the `yyyy-MM-dd HH:mm` wall storage the API expects for a row's zone. */
-function utcIsoZToWallStorage(isoZ: string, zone: string): string {
-  const dt = DateTime.fromISO(isoZ, { zone: "utc" }).setZone(zone);
-  return dt.isValid ? dt.toFormat("yyyy-MM-dd HH:mm") : isoZ;
 }
 
 /** "⋯" overflow menu for low-frequency toolbar actions (export/import). */

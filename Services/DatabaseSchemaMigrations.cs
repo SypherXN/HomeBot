@@ -451,6 +451,14 @@ public static class DatabaseSchemaMigrations
                 CREATE UNIQUE INDEX IX_WebUsers_DiscordIdentity
                 ON WebUsers(ltrim(trim(DiscordUserId), '0'))");
         }),
+        new SchemaMigrationRunner.Migration("016_web_refresh_token_replay_grace", conn =>
+        {
+            // Nullable on purpose: rows written before this migration have no ConsumedAt and stay unused.
+            SchemaMigrationRunner.TryAddColumn(conn,
+                "ALTER TABLE WebRefreshTokens ADD COLUMN ConsumedAt TEXT");
+            SchemaMigrationRunner.TryAddColumn(conn,
+                "ALTER TABLE WebRefreshTokens ADD COLUMN ReplacementTokenHash TEXT");
+        }),
     };
 
     internal static void RejectDuplicateWebDiscordIdentities(SqliteConnection conn)
