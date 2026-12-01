@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   getBuyItems,
@@ -64,11 +64,16 @@ function calendarLine(item: CalendarListItem, mode: "today" | "upcoming"): strin
   return base;
 }
 
+/** Roster-dependent sample balance, loaded apart from the base bundle so roster arrival never refetches it. */
+type PairSlice =
+  | { status: "loading" }
+  | { status: "error" }
+  | { status: "ready"; value: MoneySummary };
+
 type DashboardBundle = {
   buy: PagedBuyList;
   wishlist: PagedWishlistList;
   moneyTx: PagedMoneyTransactions;
-  moneySummary: MoneySummary | null;
   budgetMonth: {
     income: number;
     expenses: number;
@@ -114,29 +119,42 @@ export default function DashboardPage() {
   const { showToast } = useToasts();
   const { isVisible } = useNavVisibility();
 
-  const [slice, setSlice] = useState<Slice<DashboardBundle>>({ status: "loading" });
+  // Token-tagged so a completion from a previous token can never paint over the current one.
+  const [sliceState, setSliceState] = useState<{ token: string; slice: Slice<DashboardBundle> }>(
+    () => ({ token: tok, slice: canAuth ? { status: "loading" } : { status: "need_token" } })
+  );
   const [onlyMine, setOnlyMine] = useState(false);
   const [completingId, setCompletingId] = useState<number | null>(null);
   const [addingMealId, setAddingMealId] = useState<number | null>(null);
+  const [pairState, setPairState] = useState<{ key: string; state: PairSlice } | null>(null);
+  // Bumped only by explicit refresh, so roster arrival never repeats the base load.
+  const [refreshSeq, setRefreshSeq] = useState(0);
+  const loadSeq = useRef(0);
+  const tokRef = useRef(tok);
+  useEffect(() => {
+    tokRef.current = tok;
+  }, [tok]);
+
+  const slice: Slice<DashboardBundle> =
+    sliceState.token === tok
+      ? sliceState.slice
+      : canAuth
+        ? { status: "loading" }
+        : { status: "need_token" };
 
   const load = useCallback(async () => {
+    // A stale closure (e.g. Undo from the previous token) must not touch current state.
+    if (tok !== tokRef.current) return;
+    const my = ++loadSeq.current;
     if (!canAuth) {
-      setSlice({ status: "need_token" });
+      setSliceState({ token: tok, slice: { status: "need_token" } });
       return;
     }
-    setSlice({ status: "loading" });
+    setSliceState({ token: tok, slice: { status: "loading" } });
     try {
-      const roster = guildRoster.data;
-      const canPairSummary =
-        roster?.available === true && roster.members.length >= 2;
-      const u1 = canPairSummary ? roster.members[0].userId : "";
-      const u2 = canPairSummary ? roster.members[1].userId : "";
-      const n1 = canPairSummary ? roster.members[0].username || roster.members[0].displayName : "";
-      const n2 = canPairSummary ? roster.members[1].username || roster.members[1].displayName : "";
-
       const month = new Date().toISOString().slice(0, 7);
       const todayYmd = new Date().toISOString().slice(0, 10);
-      const [buy, wishlist, moneyTx, today, upcoming, tasks, moneySummary, budgetSummary, budgetCats, budgetGoals, meta, mealPlan, budgetAlerts, gcal, staleBuy] =
+      const [buy, wishlist, moneyTx, today, upcoming, tasks, budgetSummary, budgetCats, budgetGoals, meta, mealPlan, budgetAlerts, gcal, staleBuy] =
         await Promise.all([
         getBuyItems(tok, 0),
         getWishlistItems(tok, 0),
@@ -144,9 +162,6 @@ export default function DashboardPage() {
         getCalendarToday(tok, 0),
         getCalendarUpcoming(tok, 0),
         getCalendarItems(tok, 0, { type: "task" }),
-        canPairSummary && u1 && u2
-          ? getMoneySummary(tok, u1, u2, n1, n2).catch(() => null)
-          : Promise.resolve(null as MoneySummary | null),
         getBudgetSummaryMonth(tok, month).catch(() => null),
         getBudgetSummaryByCategory(tok, month).catch(() => []),
         getBudgetGoals(tok).catch(() => []),
@@ -156,6 +171,7 @@ export default function DashboardPage() {
         getGoogleCalendarStatus(tok).catch(() => null),
         getStaleBuyItems(tok, 14, 8).catch(() => ({ days: 14, items: [] as BuyListItem[] })),
       ]);
+      if (my !== loadSeq.current) return;
       const topCat = budgetCats[0];
       const topGoal = budgetGoals[0];
       const budgetMonth =
@@ -185,37 +201,82 @@ export default function DashboardPage() {
         }
       }
 
-      setSlice({
-        status: "ready",
-        value: {
-          buy,
-          wishlist,
-          moneyTx,
-          moneySummary,
-          budgetMonth,
-          budgetAlertCount: budgetAlerts.count,
-          today,
-          upcoming,
-          tasks,
-          mealsToday: mealPlan.entries,
-          staleBuy: staleBuy.items,
-          ops: {
-            backupWarning,
-            googleConnected: gcal ? gcal.connected : null,
+      setSliceState({
+        token: tok,
+        slice: {
+          status: "ready",
+          value: {
+            buy,
+            wishlist,
+            moneyTx,
+            budgetMonth,
+            budgetAlertCount: budgetAlerts.count,
+            today,
+            upcoming,
+            tasks,
+            mealsToday: mealPlan.entries,
+            staleBuy: staleBuy.items,
+            ops: {
+              backupWarning,
+              googleConnected: gcal ? gcal.connected : null,
+            },
           },
         },
       });
     } catch (e) {
-      setSlice({
-        status: "error",
-        message: e instanceof Error ? e.message : String(e),
+      if (my !== loadSeq.current) return;
+      setSliceState({
+        token: tok,
+        slice: {
+          status: "error",
+          message: e instanceof Error ? e.message : String(e),
+        },
       });
     }
-  }, [canAuth, tok, guildRoster.data]);
+  }, [canAuth, tok]);
+
+  // Explicit refresh (Retry, after a completion, Undo) reloads the base bundle and the sample balance.
+  const refresh = useCallback(() => {
+    if (tok !== tokRef.current) return;
+    void load();
+    setRefreshSeq((n) => n + 1);
+  }, [load, tok]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const pairArgs = useMemo(() => {
+    const r = guildRoster.data;
+    if (!r || !r.available || r.members.length < 2) return null;
+    const [a, b] = r.members;
+    const name1 = a.username || a.displayName;
+    const name2 = b.username || b.displayName;
+    return { user1: a.userId, user2: b.userId, name1, name2, key: `${a.userId}|${b.userId}|${name1}|${name2}` };
+  }, [guildRoster.data]);
+
+  const pairKey = canAuth && isVisible("money") && pairArgs ? `${tok}\u0000${pairArgs.key}` : null;
+
+  // Roster-dependent and independent of the base load: one request when the pair first exists.
+  useEffect(() => {
+    if (!pairKey || !pairArgs) return;
+    let stale = false;
+    setPairState({ key: pairKey, state: { status: "loading" } });
+    getMoneySummary(tok, pairArgs.user1, pairArgs.user2, pairArgs.name1, pairArgs.name2).then(
+      (value) => {
+        if (!stale) setPairState({ key: pairKey, state: { status: "ready", value } });
+      },
+      () => {
+        if (!stale) setPairState({ key: pairKey, state: { status: "error" } });
+      }
+    );
+    return () => {
+      stale = true;
+    };
+  }, [tok, pairKey, pairArgs, refreshSeq]);
+
+  const pair: PairSlice | null =
+    pairKey == null ? null : pairState?.key === pairKey ? pairState.state : { status: "loading" };
 
   const bundle = slice.status === "ready" ? slice.value : null;
 
@@ -246,8 +307,8 @@ export default function DashboardPage() {
     setCompletingId(item.id);
     try {
       await postCalendarItemComplete(tok, actor, item.id);
-      undoToast(`Completed "${item.title.trim() || "(untitled)"}".`, () => void load());
-      void load();
+      undoToast(`Completed "${item.title.trim() || "(untitled)"}".`, () => void refresh());
+      void refresh();
     } catch (err) {
       showToast({ message: err instanceof Error ? err.message : String(err), kind: "error" });
     } finally {
@@ -263,7 +324,7 @@ export default function DashboardPage() {
     setAddingMealId(entry.id);
     try {
       await postMealPlanAddToBuy(tok, entry.id, actor);
-      undoToast("Added tonight's ingredients to the buy list.", () => void load());
+      undoToast("Added tonight's ingredients to the buy list.", () => void refresh());
     } catch (err) {
       showToast({ message: err instanceof Error ? err.message : String(err), kind: "error" });
     } finally {
@@ -369,7 +430,7 @@ export default function DashboardPage() {
           <button
             type="button"
             className="ml-3 text-red-200 underline hover:text-white"
-            onClick={() => void load()}
+            onClick={() => refresh()}
           >
             Retry
           </button>
@@ -682,17 +743,25 @@ export default function DashboardPage() {
                 subtitle="Transactions & balance"
                 stat={`${bundle.moneyTx.totalCount} transactions`}
               >
-                {bundle.moneySummary ? (
+                {pair?.status === "ready" ? (
                   <p className="mt-2 text-sm leading-relaxed text-slate-300">
-                    {balanceLine(bundle.moneySummary, guildRoster.data)}
+                    {balanceLine(pair.value, guildRoster.data)}
                   </p>
+                ) : pair?.status === "loading" || (pair == null && guildRoster.loading) ? (
+                  <p className="mt-2 text-sm text-slate-500">Loading the household balance…</p>
+                ) : pair?.status === "error" ? (
+                  <p className="mt-2 text-sm text-slate-500">
+                    Could not load sample balance for the first two roster members.
+                  </p>
+                ) : guildRoster.data?.available === false ? (
+                  <p className="mt-2 text-sm text-slate-500">
+                    Discord roster unavailable — open Money to pick two people for net balance.
+                  </p>
+                ) : guildRoster.error ? (
+                  <p className="mt-2 text-sm text-slate-500">Could not load the Discord roster.</p>
                 ) : (
                   <p className="mt-2 text-sm text-slate-500">
-                    {guildRoster.data?.available === false
-                      ? "Discord roster unavailable — open Money to pick two people for net balance."
-                      : (guildRoster.data?.members.length ?? 0) < 2
-                        ? "Need at least two guild members in roster to show a sample net balance here."
-                        : "Could not load sample balance for the first two roster members."}
+                    Need at least two guild members in roster to show a sample net balance here.
                   </p>
                 )}
               </SnapshotCard>

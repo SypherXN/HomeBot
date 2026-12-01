@@ -1,19 +1,21 @@
+import { lazy } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import NavRouteGuard from "./components/NavRouteGuard";
 import AppShell from "./layout/AppShell";
-import BuyPage from "./pages/BuyPage";
-import CalendarPage from "./pages/CalendarPage";
 import DashboardPage from "./pages/DashboardPage";
-import HealthPage from "./pages/HealthPage";
 import LoginPage from "./pages/LoginPage";
-import MealPlanPage from "./pages/MealPlanPage";
-import MoneyPage from "./pages/MoneyPage";
-import BudgetPage from "./pages/BudgetPage";
-import BudgetAccountPage from "./pages/BudgetAccountPage";
 import OAuthCallbackPage from "./pages/OAuthCallbackPage";
-import SettingsPage from "./pages/SettingsPage";
-import SetupPage from "./pages/SetupPage";
-import WishlistPage from "./pages/WishlistPage";
+
+const BuyPage = lazy(() => import("./pages/BuyPage"));
+const CalendarPage = lazy(() => import("./pages/CalendarPage"));
+const HealthPage = lazy(() => import("./pages/HealthPage"));
+const MealPlanPage = lazy(() => import("./pages/MealPlanPage"));
+const MoneyPage = lazy(() => import("./pages/MoneyPage"));
+const BudgetPage = lazy(() => import("./pages/BudgetPage"));
+const BudgetAccountPage = lazy(() => import("./pages/BudgetAccountPage"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const SetupPage = lazy(() => import("./pages/SetupPage"));
+const WishlistPage = lazy(() => import("./pages/WishlistPage"));
 
 export default function App() {
   return (

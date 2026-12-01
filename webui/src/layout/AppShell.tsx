@@ -1,5 +1,5 @@
 import { Link, NavLink, Outlet } from "react-router-dom";
-import { useEffect, useMemo, useState } from "react";
+import { Component, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { buildMobileTabItems, buildMoreItems, buildNavGroups } from "../lib/navConfig";
 import { useNavVisibility } from "../nav/NavVisibilityContext";
@@ -13,6 +13,27 @@ import Sheet from "../components/Sheet";
 import { useGlobalKeyboardShortcuts } from "../hooks/useGlobalKeyboardShortcuts";
 import { useTheme } from "../theme/ThemeProvider";
 import { Icon } from "../components/icons";
+
+/** A lazy route chunk can fail to load (offline, transient 5xx); keep the shell instead of a blank page. */
+export class RouteLoadBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
+        <p>This page could not load. Check your connection, then reload.</p>
+        <button type="button" className="mt-3 underline hover:text-white" onClick={() => window.location.reload()}>
+          Reload
+        </button>
+      </div>
+    );
+  }
+}
 
 function navClass({ isActive }: { isActive: boolean }) {
   return [
@@ -343,7 +364,11 @@ export default function AppShell() {
           </div>
         ) : null}
         <main className="mx-auto min-w-0 max-w-6xl px-3 pb-28 pt-6 sm:px-5 md:pb-10 md:pt-8">
-          <Outlet />
+          <RouteLoadBoundary>
+            <Suspense fallback={<p className="text-sm text-slate-500">Loading…</p>}>
+              <Outlet />
+            </Suspense>
+          </RouteLoadBoundary>
         </main>
       </div>
 

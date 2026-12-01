@@ -10,35 +10,34 @@ export type DiscordGuildRosterState = {
   error: string | null;
 };
 
+const emptyRoster: DiscordGuildRosterState = { data: null, loading: false, error: null };
+const loadingRoster: DiscordGuildRosterState = { ...emptyRoster, loading: true };
+
 /** One GET /api/discord/guild/members per token change (shared across pickers on feature pages). */
 export function useDiscordGuildRoster(token: string): DiscordGuildRosterState {
-  const [data, setData] = useState<DiscordGuildMembersResponse | null>(null);
-  const [loading, setLoading] = useState(() => Boolean(token.trim()));
-  const [error, setError] = useState<string | null>(null);
+  const t = token.trim();
+  const initial = t ? loadingRoster : emptyRoster;
+  const [result, setResult] = useState({ token: t, state: initial });
+  // Reset during render so consumers cannot observe the previous token's roster.
+  if (result.token !== t) setResult({ token: t, state: initial });
 
   useEffect(() => {
-    const t = token.trim();
-    if (!t) {
-      setData(null);
-      setError(null);
-      return;
-    }
+    if (!t) return;
 
     const ac = new AbortController();
-    setLoading(true);
-    setError(null);
-
-    getDiscordGuildMembers(t, ac.signal)
-      .then(setData)
-      .catch((e: unknown) => {
-        if (e instanceof Error && e.name === "AbortError") return;
-        setError(e instanceof Error ? e.message : String(e));
-        setData(null);
-      })
-      .finally(() => setLoading(false));
+    void getDiscordGuildMembers(t, ac.signal).then(
+      (data) => {
+        if (!ac.signal.aborted) setResult({ token: t, state: { ...emptyRoster, data } });
+      },
+      (e: unknown) => {
+        if (!ac.signal.aborted) {
+          setResult({ token: t, state: { ...emptyRoster, error: e instanceof Error ? e.message : String(e) } });
+        }
+      }
+    );
 
     return () => ac.abort();
-  }, [token]);
+  }, [t]);
 
-  return { data, loading, error };
+  return result.token === t ? result.state : initial;
 }
