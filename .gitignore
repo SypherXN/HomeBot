@@ -6,6 +6,8 @@
 out/
 artifacts/
 publish/
+publish.new/
+publish.old/
 TestResults/
 *.user
 *.userosscache

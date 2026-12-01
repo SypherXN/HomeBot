@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AUTH_STORAGE_EPOCH,
   apiJson,
   deleteBuyItem,
   getAuthMe,
@@ -26,6 +27,7 @@ import {
   postUndo,
   postWishlistItem,
   putBuyStoreCatalog,
+  rotateAuthEpoch,
 } from "./api";
 import { AUTH_ACCESS_REFRESHED_EVENT, AUTH_STORAGE_REFRESH, AUTH_STORAGE_TOKEN } from "./auth/storageKeys";
 import { createHomeBotFetchMock, getCalls, jsonResponse } from "./test/fetchMock";
@@ -54,6 +56,15 @@ type RefreshTestCall = {
 const isRefresh = (c: RefreshTestCall) => c.url.includes("/api/auth/refresh");
 const isBuyItems = (c: RefreshTestCall) => c.url.includes("/api/buy/items");
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+const EPOCH = "epoch-1";
+
+/** The shared storage a tab reads at request time: one live session under an epoch. */
+function setSession(access: string, refresh: string, epoch = EPOCH) {
+  localStorage.setItem(AUTH_STORAGE_TOKEN, access);
+  localStorage.setItem(AUTH_STORAGE_REFRESH, refresh);
+  localStorage.setItem(AUTH_STORAGE_EPOCH, epoch);
+}
 
 /**
  * jsdom 29 has no BroadcastChannel, so fake one and fan messages out to the other
@@ -135,7 +146,7 @@ describe("API client — all subsystems", () => {
 
   /** Drive one successful rotation in this tab: 401, refresh, retry. */
   async function rotateHere() {
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     installRefreshFetch((call) => {
       if (isRefresh(call)) return jsonResponse(REFRESH_BODY);
       if (isBuyItems(call)) {
@@ -297,7 +308,7 @@ describe("API client — all subsystems", () => {
   });
 
   it("shares one in-flight refresh across simultaneous 401 retries", async () => {
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     let releaseRefresh!: (r: Response) => void;
     const refreshGate = new Promise<Response>((resolve) => {
       releaseRefresh = resolve;
@@ -335,7 +346,7 @@ describe("API client — all subsystems", () => {
   });
 
   it("a failed refresh clears the gate without looping and each request retries once", async () => {
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     let refreshCount = 0;
     let itemHits = 0;
     let itemAlways401 = false;
@@ -368,13 +379,13 @@ describe("API client — all subsystems", () => {
 
     // A still-401 retry does not refresh a second time (_authRetry).
     itemAlways401 = true;
-    await expect(apiJson("/api/buy/items", { token: "stale" })).rejects.toThrow("401");
+    await expect(apiJson("/api/buy/items", { token: "fresh-access" })).rejects.toThrow("401");
     expect(refreshCount).toBe(3);
     expect(itemHits).toBe(5);
   });
 
   it("does not refresh auth endpoints on 401", async () => {
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     const { calls } = installRefreshFetch((call) => {
       if (call.url.includes("/api/auth/")) {
         return new Response("denied", { status: 401, statusText: "Unauthorized" });
@@ -389,7 +400,7 @@ describe("API client — all subsystems", () => {
   });
 
   it("drops a refresh response when the session was signed out mid-flight", async () => {
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     let releaseRefresh!: (r: Response) => void;
     const refreshGate = new Promise<Response>((resolve) => {
       releaseRefresh = resolve;
@@ -411,7 +422,8 @@ describe("API client — all subsystems", () => {
       await tick();
       expect(itemHits).toBe(1);
 
-      // Sign-out clears both keys while the refresh is still outstanding.
+      // Sign-out clears both keys and rotates the epoch while this refresh is still outstanding.
+      rotateAuthEpoch();
       localStorage.removeItem(AUTH_STORAGE_TOKEN);
       localStorage.removeItem(AUTH_STORAGE_REFRESH);
 
@@ -428,8 +440,7 @@ describe("API client — all subsystems", () => {
   });
 
   it("drops a stale refresh response when another context rotated the token", async () => {
-    localStorage.setItem(AUTH_STORAGE_TOKEN, "old-access");
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+    setSession("stale", "stale-refresh");
     let releaseRefresh!: (r: Response) => void;
     const refreshGate = new Promise<Response>((resolve) => {
       releaseRefresh = resolve;
@@ -467,8 +478,7 @@ describe("API client — all subsystems", () => {
     const timeoutAbort = new AbortController();
     const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutAbort.signal);
     try {
-      localStorage.removeItem(AUTH_STORAGE_TOKEN);
-      localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+      setSession("stale", "stale-refresh");
       let refreshCount = 0;
       let itemHits = 0;
       const { calls } = installRefreshFetch((call) => {
@@ -501,7 +511,7 @@ describe("API client — all subsystems", () => {
       timeoutAbort.abort();
       await expect(pending).rejects.toThrow("401");
       expect(itemHits).toBe(1);
-      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBeNull();
+      expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("stale");
 
       // Gate cleared, so a later 401 refreshes and retries again.
       await expect(apiJson<{ ok: boolean }>("/api/buy/items", { token: "stale" })).resolves.toMatchObject({
@@ -523,9 +533,11 @@ describe("API client — all subsystems", () => {
     ]);
   });
 
-  it("adopts a pair broadcast by another tab and dispatches the local refresh event", () => {
-    // A tab with a session adopts; sign-out clears this key before any broadcast can revive it.
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "existing-refresh");
+  it("adopts a pair broadcast for a newer login", () => {
+    setSession("old-access", "old-refresh", "epoch-old");
+    // Another tab logged in: its write already landed in the storage every tab shares.
+    setSession("tab2-access", "tab2-refresh", "epoch-new");
+
     const events: unknown[] = [];
     const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
     window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
@@ -541,10 +553,29 @@ describe("API client — all subsystems", () => {
     expect(events).toEqual([{ accessToken: "tab2-access", refreshToken: "tab2-refresh" }]);
   });
 
+  it("ignores a broadcast whose tokens do not match storage", () => {
+    // A newer pair is already live here; a stale broadcast must not overwrite it.
+    setSession("new-access", "new-refresh", "epoch-new");
+
+    const events: unknown[] = [];
+    const onRefreshed = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    try {
+      const otherTab = new crossTab.FakeBroadcastChannel("homebot-auth");
+      otherTab.postMessage({ accessToken: "old-access", refreshToken: "old-refresh" });
+    } finally {
+      window.removeEventListener(AUTH_ACCESS_REFRESHED_EVENT, onRefreshed);
+    }
+
+    expect(events).toHaveLength(0);
+    expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("new-access");
+    expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("new-refresh");
+  });
+
   it("ignores a broadcast after sign-out so a peer cannot revive the session", () => {
-    localStorage.setItem(AUTH_STORAGE_TOKEN, "old-access");
-    localStorage.setItem(AUTH_STORAGE_REFRESH, "old-refresh");
-    // Sign-out clears both keys.
+    setSession("old-access", "old-refresh", "epoch-old");
+    // Sign-out rotates the epoch and clears both keys (AuthContext.clearSession).
+    rotateAuthEpoch();
     localStorage.removeItem(AUTH_STORAGE_TOKEN);
     localStorage.removeItem(AUTH_STORAGE_REFRESH);
 
@@ -567,11 +598,46 @@ describe("API client — all subsystems", () => {
     await rotateHere();
     expect(moduleChannel().posted).toHaveLength(1);
 
+    // Another tab rotated within this login; the message only reaches local state.
+    setSession("tab2-access", "tab2-refresh", EPOCH);
     const otherTab = new crossTab.FakeBroadcastChannel("homebot-auth");
     otherTab.postMessage({ accessToken: "tab2-access", refreshToken: "tab2-refresh" });
 
     expect(localStorage.getItem(AUTH_STORAGE_TOKEN)).toBe("tab2-access");
     expect(moduleChannel().posted).toHaveLength(1);
+  });
+
+  it("does not retry a 401 issued under an older login epoch", async () => {
+    setSession("stale", "stale-refresh", "epoch-old");
+    let releaseItem!: (r: Response) => void;
+    const itemGate = new Promise<Response>((resolve) => {
+      releaseItem = resolve;
+    });
+    const { calls } = installRefreshFetch((call) => {
+      if (isRefresh(call)) return jsonResponse(REFRESH_BODY);
+      if (isBuyItems(call)) return itemGate;
+      return jsonResponse({});
+    });
+
+    const pending = apiJson("/api/buy/items", { token: "stale" });
+    await tick();
+    expect(calls.filter(isBuyItems)).toHaveLength(1);
+
+    // Another tab signs in with a different account while this request is in flight.
+    setSession("other-access", "other-refresh", "epoch-new");
+    releaseItem(new Response("expired", { status: 401, statusText: "Unauthorized" }));
+
+    await expect(pending).rejects.toThrow("401");
+    expect(calls.filter(isRefresh)).toHaveLength(0);
+    expect(localStorage.getItem(AUTH_STORAGE_REFRESH)).toBe("other-refresh");
+  });
+
+  it("rotateAuthEpoch stores a fresh epoch each time", () => {
+    const first = rotateAuthEpoch();
+    const second = rotateAuthEpoch();
+
+    expect(first).not.toBe(second);
+    expect(localStorage.getItem(AUTH_STORAGE_EPOCH)).toBe(second);
   });
 
   it("refreshes without a cross-tab channel when BroadcastChannel is absent", async () => {
@@ -582,7 +648,7 @@ describe("API client — all subsystems", () => {
       vi.resetModules();
       const fresh = await import("./api");
       const channelsBefore = crossTab.FakeBroadcastChannel.instances.length;
-      localStorage.setItem(AUTH_STORAGE_REFRESH, "stale-refresh");
+      setSession("stale", "stale-refresh");
       installRefreshFetch((call) => {
         if (isRefresh(call)) return jsonResponse(REFRESH_BODY);
         if (isBuyItems(call)) {

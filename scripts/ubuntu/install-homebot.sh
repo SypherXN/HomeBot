@@ -46,7 +46,7 @@ esac
 echo "==> Installing packages (git, curl, wget)..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl git ca-certificates wget
+apt-get install -y -qq curl git ca-certificates wget sqlite3
 
 if ! command -v dotnet >/dev/null 2>&1; then
   echo "==> Installing .NET 10 SDK (Ubuntu ${UBUNTU_VER})..."

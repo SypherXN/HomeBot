@@ -50,6 +50,7 @@ import { defaultEndTimeForSlot, minutesToHm } from "../lib/calendarDefaults";
 import { utcIsoZToWallStorage } from "../lib/calendarWall";
 import { everyoneLayer, layerForAssignee } from "../lib/personLayers";
 import { useUndoToast } from "../hooks/useUndoToast";
+import { useToasts } from "../components/toastContext";
 import AddItemModal from "../calendar/AddItemModal";
 import AgendaView from "../calendar/AgendaView";
 import ItemDetailModal from "../calendar/ItemDetailModal";
@@ -131,6 +132,8 @@ export default function CalendarPage() {
         kind: "detail";
         itemId: number;
         isRecurring?: boolean;
+        /** Occurrence already completed: "Complete this day" is a server no-op with no undo log. */
+        isInstanceCompleted?: boolean;
         title?: string;
         instanceStartUtc?: string;
         /** Wall position on calendar (display override or canonical). */
@@ -296,6 +299,7 @@ export default function CalendarPage() {
   }
 
   const undoToast = useUndoToast();
+  const { showToast } = useToasts();
 
   function setView(next: View) {
     const p = new URLSearchParams(params);
@@ -371,13 +375,14 @@ export default function CalendarPage() {
           overrideInstanceStartUtc: startIso,
           ...(endIso ? { overrideInstanceEndUtc: endIso } : {}),
         });
+        undoToast(`Moved "${ev.title}".`, () => void loadRange());
       } else {
         await patchCalendarItem(tok, ev.id, {
           start: utcIsoZToWallStorage(startIso, ev.timeZoneId || effectiveViewerZone),
           ...(endIso ? { end: utcIsoZToWallStorage(endIso, ev.timeZoneId || effectiveViewerZone) } : {}),
         });
+        showToast({ message: `Moved "${ev.title}".`, kind: "success" });
       }
-      undoToast(`Moved "${ev.title}".`, () => void loadRange());
       void loadRange();
     } catch (err) {
       showBanner("err", err instanceof Error ? err.message : String(err));
@@ -716,6 +721,7 @@ export default function CalendarPage() {
                   kind: "detail",
                   itemId: ev.id,
                   isRecurring: ev.isRecurringInstance,
+                  isInstanceCompleted: ev.isInstanceCompleted,
                   title: ev.title,
                   instanceStartUtc: ev.instanceStartUtc,
                   instanceWallClockUtc: ev.displayInstanceStartUtc ?? ev.instanceStartUtc,
@@ -738,6 +744,7 @@ export default function CalendarPage() {
                   kind: "detail",
                   itemId: ev.id,
                   isRecurring: ev.isRecurringInstance,
+                  isInstanceCompleted: ev.isInstanceCompleted,
                   title: ev.title,
                   instanceStartUtc: ev.instanceStartUtc,
                   instanceWallClockUtc: ev.displayInstanceStartUtc ?? ev.instanceStartUtc,
@@ -759,6 +766,7 @@ export default function CalendarPage() {
                   kind: "detail",
                   itemId: ev.id,
                   isRecurring: ev.isRecurringInstance,
+                  isInstanceCompleted: ev.isInstanceCompleted,
                   title: ev.title,
                   instanceStartUtc: ev.instanceStartUtc,
                   instanceWallClockUtc: ev.displayInstanceStartUtc ?? ev.instanceStartUtc,
@@ -777,6 +785,7 @@ export default function CalendarPage() {
                   kind: "detail",
                   itemId: ev.id,
                   isRecurring: ev.isRecurringInstance,
+                  isInstanceCompleted: ev.isInstanceCompleted,
                   title: ev.title,
                   instanceStartUtc: ev.instanceStartUtc,
                   instanceWallClockUtc: ev.displayInstanceStartUtc ?? ev.instanceStartUtc,
@@ -836,14 +845,7 @@ export default function CalendarPage() {
           setModal({ kind: "none" });
           if (mode === "event") void loadRange();
           else void loadTasks();
-          if (canActor) {
-            undoToast(`Added ${mode}.`, () => {
-              void loadRange();
-              void loadTasks();
-            });
-          } else {
-            showBanner("ok", `Added ${mode}.`);
-          }
+          showToast({ message: `Added ${mode}.`, kind: "success" });
         }}
         onError={(m) => showBanner("err", m)}
       />
@@ -854,6 +856,7 @@ export default function CalendarPage() {
         isRecurringInstance={modal.kind === "detail" ? modal.isRecurring : false}
         instanceStartUtc={modal.kind === "detail" ? modal.instanceStartUtc : null}
         instanceWallClockUtc={modal.kind === "detail" ? modal.instanceWallClockUtc : null}
+        isInstanceCompleted={modal.kind === "detail" ? modal.isInstanceCompleted : false}
         initialTitle={modal.kind === "detail" ? modal.title : ""}
         token={tok}
         actorUserId={actor}
@@ -863,12 +866,16 @@ export default function CalendarPage() {
           void loadTasks();
         }}
         onError={(m) => showBanner("err", m)}
-        onSuccess={(m) =>
-          undoToast(m, () => {
-            void loadRange();
-            void loadTasks();
-          })
-        }
+        onSuccess={(m, undoLogged) => {
+          if (undoLogged) {
+            undoToast(m, () => {
+              void loadRange();
+              void loadTasks();
+            });
+          } else {
+            showToast({ message: m, kind: "success" });
+          }
+        }}
       />
     </div>
   );

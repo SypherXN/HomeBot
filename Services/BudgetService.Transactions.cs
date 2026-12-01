@@ -529,6 +529,48 @@ public partial class BudgetService
                 return recentId;
         }
 
+        var id = InsertTransactionRows(
+            conn, tx, type, amount, amountInput, categoryId, spentByUserId, accId, note, receiptUrl, merchant,
+            transactionDate, isPending, storedCurrency, storedRate, splits, tags, shareCharges, sharePayments);
+        tx.Commit();
+        if (fingerprint != null)
+            RememberRecent(fingerprint, id);
+
+        _undo.LogAction(actor, "create", "budget", id, "");
+        Audit(actor, "transaction", id, "create");
+        created = true;
+        return id;
+    }
+
+    /// <summary>
+    /// Inserts the transaction row, its splits/tags/share rows and applies the account balance
+    /// effect, all on the caller's transaction. Does not commit and writes no undo/audit entry,
+    /// so callers decide what history (if any) the insert produces.
+    /// </summary>
+    private int InsertTransactionRows(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string type,
+        double amount,
+        string amountInput,
+        int? categoryId,
+        ulong spentByUserId,
+        int accId,
+        string? note,
+        string? receiptUrl,
+        string? merchant,
+        string transactionDate,
+        bool isPending,
+        string storedCurrency,
+        double storedRate,
+        List<BudgetTransactionSplitModel>? splits,
+        List<string>? tags,
+        List<BudgetShareChargeInput>? shareCharges,
+        List<BudgetSharePaymentInput>? sharePayments)
+    {
+        var isExpense = type.Equals("expense", StringComparison.OrdinalIgnoreCase);
+        var isIncomeLike = IsIncomeLikeType(type);
+
         var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
@@ -547,8 +589,8 @@ public partial class BudgetService
         cmd.Parameters.AddWithValue("$merchant", (object?)merchant ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$date", transactionDate);
         cmd.Parameters.AddWithValue("$pend", isPending ? 1 : 0);
-        cmd.Parameters.AddWithValue("$cur", string.IsNullOrWhiteSpace(currency) ? "USD" : currency.Trim().ToUpperInvariant());
-        cmd.Parameters.AddWithValue("$rate", exchangeRateToHome <= 0 ? 1 : exchangeRateToHome);
+        cmd.Parameters.AddWithValue("$cur", storedCurrency);
+        cmd.Parameters.AddWithValue("$rate", storedRate);
         cmd.ExecuteNonQuery();
 
         var id = ReadLastId(conn);
@@ -562,13 +604,6 @@ public partial class BudgetService
             SaveSharePayments(conn, tx, id, amount, sharePayments);
 
         ApplyAccountDelta(conn, tx, accId, type, amount, null);
-        tx.Commit();
-        if (fingerprint != null)
-            RememberRecent(fingerprint, id);
-
-        _undo.LogAction(actor, "create", "budget", id, "");
-        Audit(actor, "transaction", id, "create");
-        created = true;
         return id;
     }
 
@@ -768,13 +803,15 @@ public partial class BudgetService
         string? transferToAmountInput = null,
         bool applyTransferToAmount = false)
     {
-        var existing = GetTransactionById(id);
-        if (existing == null)
-            return false;
-
         using var conn = _db.GetConnection();
         conn.Open();
-        using var tx = conn.BeginTransaction();
+        // BEGIN IMMEDIATE: take the write lock before reading the row, so the balance revert
+        // below is computed from the row exactly as it is when the change is applied.
+        using var tx = conn.BeginTransaction(deferred: false);
+
+        var existing = LoadTransactionForWrite(conn, tx, id);
+        if (existing == null)
+            return false;
 
         double? amount = null;
         if (!string.IsNullOrWhiteSpace(amountInput))
@@ -909,7 +946,12 @@ public partial class BudgetService
         {
             cmd.CommandText = $"UPDATE BudgetTransactions SET {string.Join(", ", sets)} WHERE Id=$id";
             cmd.Parameters.AddWithValue("$id", id);
-            cmd.ExecuteNonQuery();
+            // The row was read under this same write lock, so anything but exactly one row means
+            // state changed underneath us. Throwing rolls back the balance revert above.
+            var updatedRows = cmd.ExecuteNonQuery();
+            if (updatedRows != 1)
+                throw new BudgetConflictException(
+                    $"Transaction {id} changed while it was being updated; nothing was saved. Reload and try again.");
         }
 
         if (splits != null)
@@ -950,31 +992,44 @@ public partial class BudgetService
         return true;
     }
 
-    public void DeleteTransaction(int id, ulong actor)
+    /// <summary>
+    /// Deletes the transaction and reverts its balance effect in one write transaction.
+    /// Returns false when the row does not exist (never existed, or a concurrent delete won):
+    /// no balance is touched in that case, so two overlapping deletes revert exactly once.
+    /// </summary>
+    public bool DeleteTransaction(int id, ulong actor)
     {
-        var row = GetTransactionById(id);
-        if (row == null)
-            return;
+        string json;
+        using (var conn = _db.GetConnection())
+        {
+            conn.Open();
+            // BEGIN IMMEDIATE before the read: the row we revert is the row we delete.
+            using var tx = conn.BeginTransaction(deferred: false);
 
-        var json = JsonSerializer.Serialize(row);
-        using var conn = _db.GetConnection();
-        conn.Open();
-        using var tx = conn.BeginTransaction();
+            var row = LoadTransactionForWrite(conn, tx, id);
+            if (row == null)
+                return false;
 
-        var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
-        BudgetAccountBalance.RevertTransaction(conn, tx, row, defaultAccountId);
-        DeleteShareRowsForTransaction(conn, tx, id);
+            json = JsonSerializer.Serialize(row);
+            var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
+            BudgetAccountBalance.RevertTransaction(conn, tx, row, defaultAccountId);
+            DeleteShareRowsForTransaction(conn, tx, id);
 
-        var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM BudgetTransactions WHERE Id=$id";
-        cmd.Parameters.AddWithValue("$id", id);
-        cmd.ExecuteNonQuery();
+            var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM BudgetTransactions WHERE Id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            var deletedRows = cmd.ExecuteNonQuery();
+            if (deletedRows != 1)
+                throw new BudgetConflictException(
+                    $"Transaction {id} changed while it was being deleted; nothing was removed. Reload and try again.");
 
-        tx.Commit();
+            tx.Commit();
+        }
 
         _undo.LogAction(actor, "delete", "budget", id, json);
         Audit(actor, "transaction", id, "delete");
+        return true;
     }
 
     public BudgetTransactionListItemModel? GetTransactionById(int id)
@@ -982,6 +1037,13 @@ public partial class BudgetService
         using var conn = _db.GetConnection();
         conn.Open();
         using var tx = conn.BeginTransaction(deferred: true);
+        return LoadTransactionHydrated(conn, tx, id);
+    }
+
+    /// <summary>Full row (splits, tags, share summary) read on the caller's transaction.</summary>
+    private BudgetTransactionListItemModel? LoadTransactionHydrated(
+        SqliteConnection conn, SqliteTransaction tx, int id)
+    {
         var row = LoadTransactionRow(conn, tx, id);
         if (row == null) return null;
 
@@ -990,6 +1052,14 @@ public partial class BudgetService
         AttachShareSummariesScoped(conn, tx, list);
         return row;
     }
+
+    /// <summary>
+    /// Reads the row for update/delete. Callers must already hold a write transaction
+    /// (<c>BEGIN IMMEDIATE</c>) so the row cannot change between this read and the write.
+    /// </summary>
+    private BudgetTransactionListItemModel? LoadTransactionForWrite(
+        SqliteConnection conn, SqliteTransaction tx, int id) =>
+        LoadTransactionHydrated(conn, tx, id);
 
     /// <summary>Full history for reporting/export; ledger pages use the paged query above.</summary>
     private List<BudgetTransactionListItemModel> LoadAllTransactions()
@@ -1184,4 +1254,13 @@ public partial class BudgetService
         cmd.Parameters.AddWithValue("$id", accountId);
         cmd.ExecuteNonQuery();
     }
+}
+
+/// <summary>
+/// A budget write found the stored state different from what it just read under the write lock.
+/// The write is rolled back; callers should surface this as a conflict (HTTP 409), not a server error.
+/// </summary>
+public sealed class BudgetConflictException : InvalidOperationException
+{
+    public BudgetConflictException(string message) : base(message) { }
 }

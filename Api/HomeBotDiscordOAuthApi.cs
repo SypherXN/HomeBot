@@ -25,11 +25,24 @@ public static class HomeBotDiscordOAuthApi
                     });
                 }
 
-                var err = oauth.TryGetAuthorizeUrl(out var url);
+                var err = oauth.ValidateStartConfiguration();
                 if (err != null)
                     return err;
 
-                return Results.Ok(new { configured = true, authorizeUrl = url });
+                // A top-level navigation to the API's start endpoint, which binds the state to this browser
+                // with a cookie before handing off to Discord.
+                return Results.Ok(new { configured = true, authorizeUrl = DiscordOAuthService.BuildStartUrl() });
+            }).RequireRateLimiting("auth_oauth_browser");
+
+        // Top-level navigation only: a cross-origin fetch cannot store a SameSite=Lax cookie.
+        // Stays public because HomeBotApiHost's bearer gate whitelists the /oauth/url prefix.
+        app.MapGet(
+            "/api/auth/discord/oauth/url/start",
+            (HttpRequest req) =>
+            {
+                var oauth = root.GetRequiredService<DiscordOAuthService>();
+                var err = oauth.TryStartAuthorize(req, out var url);
+                return err ?? Results.Redirect(url);
             }).RequireRateLimiting("auth_oauth_browser");
 
         app.MapGet(
@@ -39,7 +52,7 @@ public static class HomeBotDiscordOAuthApi
                 var oauth = root.GetRequiredService<DiscordOAuthService>();
                 var code = req.Query["code"].ToString();
                 var state = req.Query["state"].ToString();
-                return await oauth.HandleCallbackAsync(code, state, cancellationToken).ConfigureAwait(false);
+                return await oauth.HandleCallbackAsync(req, code, state, cancellationToken).ConfigureAwait(false);
             }).RequireRateLimiting("auth_oauth_browser");
 
         app.MapPost(

@@ -321,6 +321,10 @@ public static class BudgetApiRegistration
             {
                 return ApiResults.BadRequest(ex.Message, "validation_error");
             }
+            catch (BudgetConflictException ex)
+            {
+                return ApiResults.Conflict(ex.Message, "transaction_conflict");
+            }
         });
 
         w.MapPatch("/budget/accounts/{id:int}", (HttpRequest http, int id, BudgetAccountUpdateRequest? body) =>
@@ -370,8 +374,16 @@ public static class BudgetApiRegistration
         {
             if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
                 return err!;
-            root.GetRequiredService<BudgetService>().DeleteTransaction(id, actor);
-            return Results.Ok(new { ok = true });
+            try
+            {
+                // Deleting a row that is already gone stays a successful no-op, as before.
+                root.GetRequiredService<BudgetService>().DeleteTransaction(id, actor);
+                return Results.Ok(new { ok = true });
+            }
+            catch (BudgetConflictException ex)
+            {
+                return ApiResults.Conflict(ex.Message, "transaction_conflict");
+            }
         });
 
         w.MapPut("/budget/envelopes", (HttpRequest http, BudgetEnvelopeSetRequest? body) =>
@@ -653,7 +665,20 @@ public static class BudgetApiRegistration
             using var reader = new StreamReader(file.OpenReadStream());
             var csv = await reader.ReadToEndAsync();
             ulong spender = ulong.TryParse(form["spentByUserId"], out var u) && u != 0 ? u : actor;
-            var count = root.GetRequiredService<BudgetService>().ImportCsv(csv, spender, actor);
+            int count;
+            try
+            {
+                count = root.GetRequiredService<BudgetService>().ImportCsv(csv, spender, actor);
+            }
+            catch (BudgetCsvImportException ex)
+            {
+                // Names the offending line; the import is all-or-nothing so nothing was written.
+                return ApiResults.BadRequest(ex.Message, "csv_invalid_row");
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResults.BadRequest(ex.Message, "validation_error");
+            }
             if (count > 0)
                 await BudgetApiDiscordNotify.CsvImportedAsync(root, count, actor);
             return Results.Ok(new { imported = count });

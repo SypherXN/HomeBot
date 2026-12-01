@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 public partial class BudgetService
@@ -306,6 +307,14 @@ public partial class BudgetService
         return id;
     }
 
+    /// <summary>Actor recorded in <c>BudgetAuditLog</c> for rows the system creates on a schedule.</summary>
+    internal const ulong SystemActorId = 0;
+
+    /// <summary>
+    /// Charges every active rule whose <c>NextRunDate</c> has arrived, one occurrence per rule per call.
+    /// Each occurrence is its own atomic unit (see <see cref="ProcessRecurringOccurrence"/>); a rule
+    /// that fails is logged and skipped so it cannot block the others.
+    /// </summary>
     public void ProcessDueRecurring()
     {
         var today = DateTime.UtcNow.ToString("yyyy-MM-dd");
@@ -314,38 +323,129 @@ public partial class BudgetService
             if (string.Compare(r.NextRunDate, today, StringComparison.Ordinal) > 0)
                 continue;
 
-            CreateTransaction(
-                r.Type,
-                r.AmountInput ?? r.Amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                r.CategoryId,
-                r.SpentByUserId,
-                today,
-                r.Note,
-                null,
-                r.Merchant,
-                r.AccountId,
-                false,
-                "USD",
-                1,
-                null,
-                null,
-                r.SpentByUserId);
-
-            AdvanceRecurringNextDate(r);
+            try
+            {
+                ProcessRecurringOccurrence(r.Id, r.NextRunDate, today);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[HomeBot Budget] Recurring rule {r.Id} skipped: {ex.Message}");
+            }
         }
     }
 
-    private void AdvanceRecurringNextDate(BudgetRecurringModel r)
+    /// <summary>
+    /// Posts one due occurrence of a recurring rule. The transaction row, its balance effect, the
+    /// audit row and the <c>NextRunDate</c> advance share one <c>BEGIN IMMEDIATE</c> transaction, so a
+    /// crash leaves either all of it or none of it.
+    /// <para>
+    /// Idempotency key is (rule id, expected due date): the rule is re-read under the write lock and
+    /// only charged if it is still active and still due on <paramref name="expectedDueDate"/>; the
+    /// advance is a compare-and-set on that same date. A retry, an overlapping run, or a second call
+    /// after a partial failure therefore finds the rule already advanced and charges nothing.
+    /// </para>
+    /// <para>
+    /// This is system-generated: it writes no <c>ActionLog</c> row, so it can never become a person's
+    /// "latest action" for Undo. It does write a <c>BudgetAuditLog</c> row (actor
+    /// <see cref="SystemActorId"/>) because that table is a history record, not an undo stack.
+    /// </para>
+    /// </summary>
+    /// <returns>True when a charge was posted; false when the occurrence was no longer due/active.</returns>
+    private bool ProcessRecurringOccurrence(int ruleId, string expectedDueDate, string today)
     {
-        if (!DateTime.TryParse(r.NextRunDate, out var next))
-            next = DateTime.UtcNow;
-        next = AddCadence(next, r.Cadence);
         using var conn = _db.GetConnection();
         conn.Open();
-        var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE BudgetRecurring SET NextRunDate=$d WHERE Id=$id";
-        cmd.Parameters.AddWithValue("$d", next.ToString("yyyy-MM-dd"));
-        cmd.Parameters.AddWithValue("$id", r.Id);
+        using var tx = conn.BeginTransaction(deferred: false);
+
+        var rule = LoadRecurringForRun(conn, tx, ruleId);
+        if (rule == null || !string.Equals(rule.NextRunDate, expectedDueDate, StringComparison.Ordinal))
+            return false;
+        if (string.Compare(rule.NextRunDate, today, StringComparison.Ordinal) > 0)
+            return false;
+
+        var amountInput = rule.AmountInput ?? rule.Amount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var amount = EvaluateAmount(amountInput);
+        if (amount <= 0)
+            throw new ArgumentException("Amount must be positive.");
+
+        var accId = IsIncomeLikeType(rule.Type)
+            ? rule.AccountId ?? FindDefaultDepositAccountId(conn) ?? GetDefaultAccountId(conn)
+            : rule.AccountId ?? GetDefaultAccountId(conn);
+        var categoryId = rule.CategoryId ?? ResolveCategoryFromRules(rule.Merchant, rule.Note);
+
+        var transactionId = InsertTransactionRows(
+            conn, tx, rule.Type, amount, amountInput, categoryId, rule.SpentByUserId, accId,
+            rule.Note, null, rule.Merchant, today, false, "USD", 1, null, null, null, null);
+
+        if (!DateTime.TryParse(rule.NextRunDate, out var next))
+            next = DateTime.UtcNow;
+        next = AddCadence(next, rule.Cadence);
+
+        using (var advance = conn.CreateCommand())
+        {
+            advance.Transaction = tx;
+            advance.CommandText = @"
+                UPDATE BudgetRecurring SET NextRunDate=$next
+                WHERE Id=$id AND IsActive=1 AND NextRunDate=$expected";
+            advance.Parameters.AddWithValue("$next", next.ToString("yyyy-MM-dd"));
+            advance.Parameters.AddWithValue("$id", ruleId);
+            advance.Parameters.AddWithValue("$expected", expectedDueDate);
+            if (advance.ExecuteNonQuery() != 1)
+                throw new BudgetConflictException(
+                    $"Recurring rule {ruleId} changed while its {expectedDueDate} occurrence was being posted.");
+        }
+
+        AuditInTransaction(conn, tx, SystemActorId, "transaction", transactionId, "recurring_create",
+            new { recurringId = ruleId, dueDate = expectedDueDate });
+
+        tx.Commit();
+        return true;
+    }
+
+    private static BudgetRecurringModel? LoadRecurringForRun(SqliteConnection conn, SqliteTransaction tx, int id)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            SELECT Id, Amount, AmountInput, CategoryId, SpentByUserId, Cadence, NextRunDate,
+                   Note, Merchant, Type, IsActive, AccountId
+            FROM BudgetRecurring WHERE Id=$id AND IsActive=1";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return new BudgetRecurringModel
+        {
+            Id = reader.GetInt32(0),
+            Amount = reader.GetDouble(1),
+            AmountInput = reader.IsDBNull(2) ? null : reader.GetString(2),
+            CategoryId = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+            SpentByUserId = (ulong)reader.GetInt64(4),
+            Cadence = reader.GetString(5),
+            NextRunDate = reader.GetString(6),
+            Note = reader.IsDBNull(7) ? null : reader.GetString(7),
+            Merchant = reader.IsDBNull(8) ? null : reader.GetString(8),
+            Type = reader.GetString(9),
+            IsActive = reader.GetInt64(10) != 0,
+            AccountId = reader.IsDBNull(11) ? null : reader.GetInt32(11)
+        };
+    }
+
+    /// <summary><see cref="Audit"/> on the caller's transaction (no second connection, no lock wait).</summary>
+    private static void AuditInTransaction(
+        SqliteConnection conn, SqliteTransaction tx, ulong actor, string entityType, int entityId,
+        string action, object? data = null)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            INSERT INTO BudgetAuditLog (EntityType, EntityId, ActorUserId, Action, DataJson)
+            VALUES ($t, $id, $actor, $action, $json)";
+        cmd.Parameters.AddWithValue("$t", entityType);
+        cmd.Parameters.AddWithValue("$id", entityId);
+        cmd.Parameters.AddWithValue("$actor", (long)actor);
+        cmd.Parameters.AddWithValue("$action", action);
+        cmd.Parameters.AddWithValue("$json", data == null ? DBNull.Value : JsonSerializer.Serialize(data));
         cmd.ExecuteNonQuery();
     }
 

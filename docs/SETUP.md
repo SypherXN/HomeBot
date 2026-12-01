@@ -85,6 +85,7 @@ You need the items below on the machine where you will **run HomeBot** and (for 
 |-------------|-----|
 | **Discord account** with permission to **manage** a server (or your own test server) | Create the bot and invite it. |
 | **Git** | Clone the repo and pull updates. |
+| **`sqlite3` CLI** (Ubuntu host) | `scripts/restore-homebot-backup.sh` verifies a backup file before replacing the live database. |
 | **.NET SDK 10** | Runs the bot and API (`net10.0` in the project file). |
 | **Node.js 20+** and **npm** | Local Web UI dev server and build. |
 | **GitHub account** | Only required for GitHub Pages ([Section 13](#13-optional--github-pages-static-web-ui)) or cloning from GitHub. |
@@ -955,7 +956,7 @@ The subsections below are the **manual equivalent** of the same layout (`/opt/ho
 
 ```bash
 sudo apt update
-sudo apt install -y curl git ca-certificates
+sudo apt install -y curl git ca-certificates sqlite3
 ```
 
 ### 8.2 .NET 10 SDK (Microsoft package feed)

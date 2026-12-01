@@ -34,10 +34,57 @@ if ! env_file_ready "${ENV_FILE}"; then
   exit 1
 fi
 
+BK_DIR="${HOMEBOT_BACKUP_DIR:-$(read_env_var "${ENV_FILE}" HOMEBOT_BACKUP_DIR || true)}"
+BK_DIR="${BK_DIR:-${INSTALL_ROOT}/backups}"
+
+# Resolve the SQLite file from HOMEBOT_DATABASE_PATH (bare path or "Data Source=..." form).
+DB_PATH="$(read_env_var "${ENV_FILE}" HOMEBOT_DATABASE_PATH || true)"
+DB_PATH="${DB_PATH:-${APP_DIR}/homebot.db}"
+if [[ "${DB_PATH,,}" == "data source="* ]]; then
+  DB_PATH="${DB_PATH:12}"
+  DB_PATH="${DB_PATH%%;*}"
+fi
+[[ "${DB_PATH}" == /* ]] || DB_PATH="${APP_DIR}/${DB_PATH}"
+
+snapshot_db() {
+  local base stamp
+  if [[ ! -f "${DB_PATH}" ]]; then
+    echo "==> No database at ${DB_PATH}; skipping pre-update snapshot."
+    return 0
+  fi
+  mkdir -p "${BK_DIR}"
+  base="$(basename "${DB_PATH}")"
+  stamp="$(date +%F-%H%M)"
+  cp -a "${DB_PATH}" "${BK_DIR}/${base}.${stamp}"
+  # cp -a keeps the live DB mtime; mark the snapshot time instead (same as backup-homebot-sqlite.sh).
+  touch "${BK_DIR}/${base}.${stamp}"
+  for ext in wal shm; do
+    if [[ -f "${DB_PATH}-${ext}" ]]; then
+      cp -a "${DB_PATH}-${ext}" "${BK_DIR}/${base}.${stamp}-${ext}"
+    fi
+  done
+  echo "==> Pre-update database snapshot: ${BK_DIR}/${base}.${stamp}"
+}
+
+stopped=0
+on_exit() {
+  local status
+  status=$?
+  if [[ "${stopped}" -eq 1 ]] && ! systemctl is-active --quiet "${SERVICE_NAME}"; then
+    echo "Update failed (exit ${status}); restarting ${SERVICE_NAME} (check the publish output if publish failed)..." >&2
+    systemctl start "${SERVICE_NAME}" || echo "ERROR: could not restart ${SERVICE_NAME}; start it manually." >&2
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
+
 if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
   echo "==> Stopping ${SERVICE_NAME}..."
   systemctl stop "${SERVICE_NAME}"
+  stopped=1
 fi
+
+snapshot_db
 
 echo "==> git pull (${APP_DIR})"
 sudo -u homebot bash -c "cd '${APP_DIR}' && git pull --ff-only"

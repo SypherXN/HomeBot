@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -125,6 +126,81 @@ public sealed class BudgetApiTests : IDisposable
         _client.DefaultRequestHeaders.Authorization = null;
         var unauthorized = await _client.GetAsync("/api/budget/merchants");
         Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+    }
+
+    [Fact]
+    public async Task Csv_import_with_a_malformed_row_returns_400_naming_the_line_and_writes_nothing()
+    {
+        var csv = "Id,Type,Date,Amount,Currency,Category,SpentByUserId,Merchant,Note,Tags\n"
+            + "1,expense,2026-03-01,10,USD,,,Cafe,ok,\n"
+            + "2,expense,2026-03-02,oops,USD,,,Cafe,bad,\n";
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(csv), "file", "import.csv");
+
+        var res = await _client.PostAsync($"/api/budget/import.csv?actorUserId={Actor}", form);
+
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        var body = await res.Content.ReadAsStringAsync();
+        Assert.Contains("line 3", body);
+        Assert.Contains("csv_invalid_row", body);
+
+        var list = await _client.GetAsync($"/api/budget/transactions?actorUserId={Actor}&month=2026-03");
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        Assert.DoesNotContain("Cafe", await list.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Transaction_conflict_maps_to_409_transaction_conflict()
+    {
+        var month = DateTime.UtcNow.ToString("yyyy-MM");
+        var created = await _client.PostAsJsonAsync(
+            $"/api/budget/transactions?actorUserId={Actor}",
+            new
+            {
+                type = "expense",
+                amountInput = "12",
+                spentByUserId = Actor.ToString(),
+                transactionDate = $"{month}-10"
+            });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = (await created.Content.ReadFromJsonAsync<Dictionary<string, int>>())!["id"];
+
+        // Triggers that silently skip the row change make the guarded UPDATE/DELETE report zero
+        // affected rows without touching the service, so the production conflict branch runs.
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                CREATE TRIGGER budget_skip_update BEFORE UPDATE ON BudgetTransactions
+                BEGIN SELECT RAISE(IGNORE); END;
+                CREATE TRIGGER budget_skip_delete BEFORE DELETE ON BudgetTransactions
+                BEGIN SELECT RAISE(IGNORE); END;";
+            cmd.ExecuteNonQuery();
+        }
+
+        using var patch = await _client.PatchAsJsonAsync(
+            $"/api/budget/transactions/{id}?actorUserId={Actor}", new { note = "conflict" });
+        Assert.Equal(HttpStatusCode.Conflict, patch.StatusCode);
+        Assert.Equal(
+            "transaction_conflict",
+            (await patch.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
+        using var delete = await _client.DeleteAsync($"/api/budget/transactions/{id}?actorUserId={Actor}");
+        Assert.Equal(HttpStatusCode.Conflict, delete.StatusCode);
+        Assert.Equal(
+            "transaction_conflict",
+            (await delete.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
+        // Each conflict rolls its transaction back, so the row is untouched.
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var count = conn.CreateCommand();
+            count.CommandText = "SELECT COUNT(*) FROM BudgetTransactions WHERE Id = $id";
+            count.Parameters.AddWithValue("$id", id);
+            Assert.Equal(1, Convert.ToInt32(count.ExecuteScalar()));
+        }
     }
 
     [Fact]

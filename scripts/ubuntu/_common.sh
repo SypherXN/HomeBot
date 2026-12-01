@@ -94,7 +94,44 @@ EOF
 
 publish_homebot() {
   local app_dir="$1"
-  sudo -u homebot bash -c "cd '${app_dir}' && dotnet publish -c Release -o '${app_dir}/publish'"
+  local live="${app_dir}/publish" staging="${app_dir}/publish.new" previous="${app_dir}/publish.old"
+
+  # Self-heal an interrupted swap: a kill between "mv live previous" and "mv staging live"
+  # leaves no ${live}, so the service has nothing to execute. Put the old build back first.
+  # On a fresh install neither directory exists, so this is a no-op.
+  if [[ ! -d "${live}" && -d "${previous}" ]]; then
+    echo "Found ${previous} but no ${live} (interrupted update); restoring it." >&2
+    if ! mv "${previous}" "${live}"; then
+      echo "Could not restore ${previous} to ${live}." >&2
+      return 1
+    fi
+  fi
+
+  # Build into a staging tree. If dotnet publish fails midway, the directory systemd
+  # runs ("${live}") is untouched, so a caller's restart trap still starts the old build.
+  rm -rf "${staging}"
+  if ! sudo -u homebot bash -c "cd '${app_dir}' && dotnet publish -c Release -o '${staging}'"; then
+    echo "Publish failed; ${live} left unchanged." >&2
+    return 1
+  fi
+  if [[ ! -f "${staging}/HomeBot.dll" ]]; then
+    echo "Publish produced no ${staging}/HomeBot.dll; ${live} left unchanged." >&2
+    return 1
+  fi
+
+  # Swap by rename (same filesystem, inside APP_DIR) so systemd never sees a partial tree.
+  rm -rf "${previous}"
+  if [[ -d "${live}" ]] && ! mv "${live}" "${previous}"; then
+    echo "Could not move ${live} to ${previous}; ${live} left unchanged." >&2
+    return 1
+  fi
+  if ! mv "${staging}" "${live}"; then
+    echo "Could not move ${staging} into ${live}; restoring ${previous}." >&2
+    if [[ -d "${previous}" ]]; then
+      mv "${previous}" "${live}" || true
+    fi
+    return 1
+  fi
 }
 
 # Git does not track the executable bit on these scripts; systemd units invoke them directly.

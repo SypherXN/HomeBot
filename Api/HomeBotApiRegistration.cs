@@ -15,6 +15,15 @@ public static class HomeBotApiRegistration
         HouseholdConfigApi.MapHouseholdConfigRoutes(app, root);
     }
 
+    /// <summary>HttpContext.Items key set by the API auth middleware: <see cref="CredentialKindStatic"/> or <see cref="CredentialKindJwt"/>.</summary>
+    public const string CredentialKindItemKey = "homebot.credential.kind";
+
+    public const string CredentialKindStatic = "static";
+    public const string CredentialKindJwt = "jwt";
+
+    /// <summary>HttpContext.Items key set by the API auth middleware holding the web JWT's verified Discord id.</summary>
+    public const string VerifiedActorItemKey = "homebot.credential.actor";
+
     private static bool TryActor(IQueryCollection query, out ulong actor, out IResult? error)
     {
         actor = 0;
@@ -27,6 +36,45 @@ public static class HomeBotApiRegistration
             return false;
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the /undo actor. A verified web JWT fixes the actor and an optional actorUserId must match it;
+    /// the static service token keeps the query-only contract. No credential never falls back to static.
+    /// </summary>
+    private static bool TryUndoActor(HttpContext http, out ulong actor, out IResult? error)
+    {
+        actor = 0;
+        error = null;
+
+        var kind = http.Items.TryGetValue(CredentialKindItemKey, out var rawKind) ? rawKind as string : null;
+
+        if (string.Equals(kind, CredentialKindStatic, StringComparison.Ordinal))
+            return TryActor(http.Request.Query, out actor, out error);
+
+        if (!string.Equals(kind, CredentialKindJwt, StringComparison.Ordinal) ||
+            !http.Items.TryGetValue(VerifiedActorItemKey, out var rawActor) ||
+            rawActor is not ulong verified ||
+            verified == 0)
+        {
+            error = Results.Json(
+                new ApiErrorBody("A verified bearer token is required for undo.", "unauthorized"),
+                statusCode: StatusCodes.Status401Unauthorized);
+            return false;
+        }
+
+        var requested = http.Request.Query["actorUserId"].ToString();
+        if (!string.IsNullOrWhiteSpace(requested) &&
+            (!ulong.TryParse(requested, out var requestedId) || requestedId != verified))
+        {
+            error = ApiResults.Forbidden(
+                "Query parameter 'actorUserId' does not match the authenticated user.",
+                "actor_mismatch");
+            return false;
+        }
+
+        actor = verified;
         return true;
     }
 
@@ -1059,9 +1107,9 @@ public static class HomeBotApiRegistration
             return Results.Ok(new { ok = true });
         });
 
-        w.MapPost("/undo", (HttpRequest http) =>
+        w.MapPost("/undo", (HttpContext http) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryUndoActor(http, out var actor, out var err))
                 return err!;
 
             var result = root.GetRequiredService<UndoService>().ApplyLastUndo(actor);

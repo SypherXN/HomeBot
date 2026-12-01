@@ -5,7 +5,6 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Data.Sqlite;
 
 /// <summary>
 /// Discord OAuth2 (authorization code) for Web UI sign-in. Uses env
@@ -18,6 +17,13 @@ public sealed class DiscordOAuthService
     private const string DiscordTokenEndpoint = "https://discord.com/api/oauth2/token";
     private const string DiscordMeEndpoint = "https://discord.com/api/users/@me";
     private const string DiscordAuthorizeHost = "https://discord.com/api/oauth2/authorize";
+    private const string StateCookiePath = "/api/auth/discord/oauth";
+    private const string CallbackPathSuffix = "/api/auth/discord/oauth/callback";
+    private const string StartPath = "/api/auth/discord/oauth/url/start";
+    private static readonly TimeSpan StateCookieLifetime = TimeSpan.FromMinutes(10);
+
+    /// <summary>Cookie carrying the browser binding for a pending OAuth <c>state</c>.</summary>
+    public const string StateCookieName = "homebot_discord_oauth_state";
 
     private readonly DatabaseService _db;
     private readonly WebAuthService _auth;
@@ -46,9 +52,48 @@ public sealed class DiscordOAuthService
         !string.IsNullOrEmpty(ReadClientSecret()) &&
         !string.IsNullOrEmpty(ReadRedirectUri());
 
-    public IResult? TryGetAuthorizeUrl(out string authorizeUrl)
+    /// <summary>
+    /// Validates the configuration needed to start a flow; returns <c>null</c> when the flow may start.
+    /// </summary>
+    public IResult? ValidateStartConfiguration() => TryValidateAuthorizeConfig(out _);
+
+    /// <summary>
+    /// URL the browser must navigate to in order to start a flow: a top-level navigation to
+    /// <c>/api/auth/discord/oauth/url/start</c>, which sets the state-binding cookie and redirects to Discord.
+    /// </summary>
+    public static string BuildStartUrl()
+    {
+        var redirect = (ReadRedirectUri() ?? "").Trim().TrimEnd('/');
+        string baseUrl;
+        if (redirect.EndsWith(CallbackPathSuffix, StringComparison.OrdinalIgnoreCase))
+            baseUrl = redirect[..^CallbackPathSuffix.Length];
+        else if (Uri.TryCreate(redirect, UriKind.Absolute, out var uri))
+            baseUrl = uri.GetLeftPart(UriPartial.Authority);
+        else
+            baseUrl = redirect;
+        return baseUrl + StartPath;
+    }
+
+    /// <summary>
+    /// Mints a signed state, binds it to this browser with a short-lived cookie, and returns the
+    /// Discord authorize URL. Must be called from a top-level navigation so the cookie is stored.
+    /// </summary>
+    public IResult? TryStartAuthorize(HttpRequest request, out string authorizeUrl)
     {
         authorizeUrl = "";
+        var err = TryValidateAuthorizeConfig(out var secret);
+        if (err != null)
+            return err;
+
+        var state = CreateSignedState(secret!);
+        SetStateCookie(request, state, secret!);
+        authorizeUrl = BuildAuthorizeUrl(state);
+        return null;
+    }
+
+    private IResult? TryValidateAuthorizeConfig(out string? secret)
+    {
+        secret = null;
         if (!IsOAuthConfigured())
         {
             return ApiResults.BadRequest(
@@ -56,7 +101,7 @@ public sealed class DiscordOAuthService
                 "oauth_not_configured");
         }
 
-        var secret = WebAuthService.ReadJwtSecret();
+        secret = WebAuthService.ReadJwtSecret();
         if (!WebAuthService.IsJwtSecretConfigured(secret))
         {
             return ApiResults.BadRequest(
@@ -64,27 +109,42 @@ public sealed class DiscordOAuthService
                 "jwt_not_configured");
         }
 
-        var state = CreateSignedState(secret!);
-        var clientId = ReadClientId()!;
-        var redirect = ReadRedirectUri()!;
+        return null;
+    }
+
+    private static string BuildAuthorizeUrl(string state)
+    {
         var q = new Dictionary<string, string?>
         {
-            ["client_id"] = clientId,
-            ["redirect_uri"] = redirect,
+            ["client_id"] = ReadClientId()!,
+            ["redirect_uri"] = ReadRedirectUri()!,
             ["response_type"] = "code",
             ["scope"] = "identify",
             ["state"] = state,
             ["prompt"] = "consent",
         };
-        authorizeUrl = QueryHelpers.AddQueryString(DiscordAuthorizeHost, q);
-        return null;
+        return QueryHelpers.AddQueryString(DiscordAuthorizeHost, q);
     }
 
-    public async Task<IResult> HandleCallbackAsync(string code, string state, CancellationToken cancellationToken)
+    public async Task<IResult> HandleCallbackAsync(
+        HttpRequest request, string code, string state, CancellationToken cancellationToken)
     {
         var fe = ReadFrontendBase().TrimEnd('/');
         var secret = WebAuthService.ReadJwtSecret();
-        if (!WebAuthService.IsJwtSecretConfigured(secret) || !ValidateSignedState(state, secret!))
+        var cookie = request.Cookies[StateCookieName];
+        var boundSecret = secret is not null && WebAuthService.IsJwtSecretConfigured(secret);
+
+        var stateOk =
+            boundSecret &&
+            cookie is not null &&
+            ValidateSignedState(state, secret!) &&
+            FixedTimeEquals(cookie, StateCookieValue(state, secret!));
+
+        // One-shot: drop the binding cookie whenever the browser presents one.
+        if (cookie is not null)
+            ClearStateCookie(request);
+
+        if (!stateOk)
             return Results.Redirect($"{fe}/oauth/callback?oauth_error=invalid_state");
 
         if (string.IsNullOrWhiteSpace(code))
@@ -129,8 +189,11 @@ public sealed class DiscordOAuthService
         {
             conn.Open();
             using var cmd = conn.CreateCommand();
+            // One statement: the row is deleted by the same statement that returns it, so exactly one
+            // caller can receive it (SQLite serializes writers; the loser gets no row).
             cmd.CommandText = @"
-                SELECT Username, DiscordUserId, ExpiresAt FROM WebOAuthExchangeCodes WHERE Code = $c";
+                DELETE FROM WebOAuthExchangeCodes WHERE Code = $c
+                RETURNING Username, DiscordUserId, ExpiresAt";
             cmd.Parameters.AddWithValue("$c", code.Trim());
 
             using var reader = cmd.ExecuteReader();
@@ -142,17 +205,15 @@ public sealed class DiscordOAuthService
             var expRaw = reader.GetString(2);
             reader.Close();
 
+            // The row was already removed by the DELETE above.
             if (!DateTimeOffset.TryParse(
                     expRaw,
                     CultureInfo.InvariantCulture,
                     DateTimeStyles.RoundtripKind,
                     out var exp) || DateTimeOffset.UtcNow > exp)
             {
-                DeleteExchange(conn, code.Trim());
                 return ApiResults.BadRequest("OAuth code has expired.", "oauth_code_expired");
             }
-
-            DeleteExchange(conn, code.Trim());
         }
 
         var fresh = _auth.TryIssueJwtForWebUserByDiscordId(discordUserId);
@@ -177,13 +238,38 @@ public sealed class DiscordOAuthService
         string RefreshToken,
         int RefreshExpiresInSeconds);
 
-    private static void DeleteExchange(SqliteConnection conn, string code)
+    private static string StateCookieValue(string state, string jwtSecret)
     {
-        using var del = conn.CreateCommand();
-        del.CommandText = "DELETE FROM WebOAuthExchangeCodes WHERE Code = $c";
-        del.Parameters.AddWithValue("$c", code);
-        del.ExecuteNonQuery();
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(jwtSecret));
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes("discord-oauth-state:" + state)));
     }
+
+    private static bool FixedTimeEquals(string a, string b) =>
+        CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(a),
+            Encoding.UTF8.GetBytes(b));
+
+    private static CookieOptions StateCookieOptions(bool secure, TimeSpan maxAge) => new()
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Secure = secure,
+        Path = StateCookiePath,
+        MaxAge = maxAge,
+        IsEssential = true,
+    };
+
+    private static void SetStateCookie(HttpRequest request, string state, string jwtSecret) =>
+        request.HttpContext.Response.Cookies.Append(
+            StateCookieName,
+            StateCookieValue(state, jwtSecret),
+            StateCookieOptions(request.IsHttps, StateCookieLifetime));
+
+    private static void ClearStateCookie(HttpRequest request) =>
+        request.HttpContext.Response.Cookies.Append(
+            StateCookieName,
+            "",
+            StateCookieOptions(request.IsHttps, TimeSpan.Zero));
 
     private void StoreExchange(string code, string username, string discordUserId)
     {

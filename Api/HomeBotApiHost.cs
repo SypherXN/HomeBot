@@ -273,10 +273,20 @@ public static class HomeBotApiHost
 
             var token = authHeader[prefix.Length..].Trim();
             var accepted = false;
+            string? credentialKind = null;
+            ulong? verifiedActor = null;
             if (staticOk && string.Equals(token, apiToken, StringComparison.Ordinal))
+            {
                 accepted = true;
-            else if (jwtOk && HomeBotJwtTokens.TryValidate(token, jwtSecret!, out _, out _))
+                credentialKind = HomeBotApiRegistration.CredentialKindStatic;
+            }
+            else if (jwtOk && HomeBotJwtTokens.TryValidate(token, jwtSecret!, out _, out var jwtDiscordId))
+            {
                 accepted = true;
+                credentialKind = HomeBotApiRegistration.CredentialKindJwt;
+                if (ulong.TryParse(jwtDiscordId, out var jwtActor) && jwtActor != 0)
+                    verifiedActor = jwtActor;
+            }
 
             if (!accepted)
             {
@@ -285,6 +295,12 @@ public static class HomeBotApiHost
                     new ApiErrorBody("Invalid token.", "unauthorized"));
                 return;
             }
+
+            // Carry which credential authenticated this request (and the JWT's verified Discord id) so routes
+            // such as /undo can refuse a caller-supplied actorUserId under web-JWT auth.
+            context.Items[HomeBotApiRegistration.CredentialKindItemKey] = credentialKind;
+            if (verifiedActor is ulong verifiedActorId)
+                context.Items[HomeBotApiRegistration.VerifiedActorItemKey] = verifiedActorId;
 
             await next();
         });

@@ -514,29 +514,157 @@ public partial class BudgetService
         return sb.ToString();
     }
 
+    private sealed record CsvImportRow(
+        int Line, string Type, string Date, string AmountInput, double Amount, string Currency, double Rate,
+        int? CategoryId, ulong Spender, string? Merchant, string? Note, List<string> Tags);
+
+    /// <summary>
+    /// All-or-nothing CSV import. Every non-blank row is validated first (line numbers are physical
+    /// file lines, header = line 1); a malformed row rejects the whole file with
+    /// <see cref="BudgetCsvImportException"/> and nothing is written. Valid files are written in a
+    /// single <c>BEGIN IMMEDIATE</c> transaction, so they commit together or not at all.
+    /// Columns: Id,Type,Date,Amount,Currency,Category,SpentByUserId,Merchant,Note,Tags (as ExportCsv writes).
+    /// Currency is stored with the transaction (rate resolved like a manual entry), Category must name
+    /// an existing category, and Tags are stored. Only expense/income rows can be imported.
+    /// </summary>
     public int ImportCsv(string csv, ulong defaultSpentBy, ulong actor)
     {
-        var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (lines.Length < 2) return 0;
-        var count = 0;
-        for (var i = 1; i < lines.Length; i++)
+        var rows = ParseImportRows(csv ?? "", defaultSpentBy);
+        if (rows.Count == 0) return 0;
+
+        var ids = new List<int>(rows.Count);
+        using (var conn = _db.GetConnection())
         {
-            var cols = ParseCsvLine(lines[i]);
-            if (cols.Count < 4) continue;
-            var type = cols.Count > 1 ? cols[1] : "expense";
-            var date = cols.Count > 2 ? cols[2] : DateTime.UtcNow.ToString("yyyy-MM-dd");
-            var amountInput = cols.Count > 3 ? cols[3] : "0";
-            var merchant = cols.Count > 7 ? cols[7] : null;
-            var note = cols.Count > 8 ? cols[8] : null;
-            ulong spender = defaultSpentBy;
-            if (cols.Count > 6 && ulong.TryParse(cols[6], out var u))
-                spender = u;
-            CreateTransaction(type, amountInput, null, spender, date, note, null, merchant, null, false, "USD", 1, null,
-                null, actor);
-            count++;
+            conn.Open();
+            using var tx = conn.BeginTransaction(deferred: false);
+            var expenseAccountId = GetDefaultAccountId(conn);
+            var incomeAccountId = FindDefaultDepositAccountId(conn) ?? expenseAccountId;
+
+            foreach (var row in rows)
+            {
+                var accountId = IsIncomeLikeType(row.Type) ? incomeAccountId : expenseAccountId;
+                var id = InsertTransactionRows(
+                    conn, tx, row.Type, row.Amount, row.AmountInput, row.CategoryId, row.Spender, accountId,
+                    row.Note, null, row.Merchant, row.Date, false, row.Currency, row.Rate, null,
+                    row.Tags.Count > 0 ? row.Tags : null, null, null);
+                AuditInTransaction(conn, tx, actor, "transaction", id, "create");
+                ids.Add(id);
+            }
+
+            tx.Commit();
         }
 
-        return count;
+        // Same undo history an import always produced (one create entry per row), written only
+        // after the rows are durably committed so a failed import never leaves undo entries.
+        // The import is already committed at this point, so an undo-log failure must not fail the
+        // response (there is no idempotency key; the user would retry and duplicate every row).
+        foreach (var id in ids)
+        {
+            try
+            {
+                _undo.LogAction(actor, "create", "budget", id, "");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[HomeBot Budget] Undo entry for imported transaction {id} not written: {ex.Message}");
+            }
+        }
+
+        return ids.Count;
+    }
+
+    private List<CsvImportRow> ParseImportRows(string csv, ulong defaultSpentBy)
+    {
+        var lines = csv.TrimStart('﻿').Split('\n');
+        var categories = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in GetCategories())
+            categories.TryAdd(c.Name.Trim(), c.Id);
+        var rules = GetCategorizeRules(activeOnly: true);
+        var rates = new Dictionary<(string, string), double>();
+        var rows = new List<CsvImportRow>();
+        var headerSeen = false;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].Trim();
+            if (line.Length == 0) continue;
+            if (!headerSeen)
+            {
+                headerSeen = true;
+                continue;
+            }
+
+            var n = i + 1;
+            if (line.Count(ch => ch == '"') % 2 != 0)
+                throw new BudgetCsvImportException(n, "unbalanced quote.");
+            var cols = ParseCsvLine(line);
+            if (cols.Count < 4)
+                throw new BudgetCsvImportException(n, $"expected at least 4 columns (Id,Type,Date,Amount) but found {cols.Count}.");
+
+            var type = cols[1].Trim().ToLowerInvariant();
+            if (type is not ("expense" or "income"))
+                throw new BudgetCsvImportException(n, $"type '{cols[1].Trim()}' cannot be imported (only expense or income).");
+
+            if (!DateTime.TryParse(cols[2].Trim(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+                throw new BudgetCsvImportException(n, $"date '{cols[2].Trim()}' is not a valid date.");
+            var date = dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            var amountInput = cols[3].Trim();
+            var amount = EvaluateAmount(amountInput);
+            if (amount <= 0)
+                throw new BudgetCsvImportException(n, $"amount '{amountInput}' must be a positive number.");
+
+            var currency = cols.Count > 4 ? cols[4].Trim().ToUpperInvariant() : "";
+            if (currency.Length == 0) currency = "USD";
+            if (currency.Length != 3 || !currency.All(ch => ch is >= 'A' and <= 'Z'))
+                throw new BudgetCsvImportException(n, $"currency '{cols[4].Trim()}' must be a 3-letter code.");
+            double rate = 1;
+            if (currency != "USD" && !rates.TryGetValue((currency, date), out rate))
+            {
+                rate = ResolveExchangeRateToHome(currency, "USD", date);
+                rates[(currency, date)] = rate;
+            }
+
+            var merchant = cols.Count > 7 && cols[7].Trim().Length > 0 ? cols[7].Trim() : null;
+            var note = cols.Count > 8 && cols[8].Trim().Length > 0 ? cols[8].Trim() : null;
+
+            int? categoryId = null;
+            var categoryName = cols.Count > 5 ? cols[5].Trim() : "";
+            if (categoryName.Length > 0)
+            {
+                if (!categories.TryGetValue(categoryName, out var cid))
+                    throw new BudgetCsvImportException(n, $"category '{categoryName}' does not exist.");
+                categoryId = cid;
+            }
+            else
+            {
+                foreach (var rule in rules)
+                {
+                    var haystack = rule.MatchField == "note" ? note ?? "" : merchant ?? "";
+                    if (haystack.Contains(rule.MatchContains, StringComparison.OrdinalIgnoreCase))
+                    {
+                        categoryId = rule.CategoryId;
+                        break;
+                    }
+                }
+            }
+
+            var spender = defaultSpentBy;
+            if (cols.Count > 6 && cols[6].Trim().Length > 0)
+            {
+                if (!ulong.TryParse(cols[6].Trim(), out spender))
+                    throw new BudgetCsvImportException(n, $"SpentByUserId '{cols[6].Trim()}' is not a valid user id.");
+            }
+
+            var tags = cols.Count > 9
+                ? cols[9].Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList()
+                : new List<string>();
+
+            rows.Add(new CsvImportRow(
+                n, type, date, amountInput, amount, currency, rate, categoryId, spender, merchant, note, tags));
+        }
+
+        return rows;
     }
 
     private static string CsvEscape(string s)
@@ -573,5 +701,17 @@ public partial class BudgetService
 
         result.Add(cur.ToString());
         return result;
+    }
+}
+
+/// <summary>A CSV import row was malformed; the whole import was rejected and nothing was written.</summary>
+public sealed class BudgetCsvImportException : ArgumentException
+{
+    public int Line { get; }
+
+    public BudgetCsvImportException(int line, string reason)
+        : base($"CSV line {line}: {reason} Nothing was imported.")
+    {
+        Line = line;
     }
 }

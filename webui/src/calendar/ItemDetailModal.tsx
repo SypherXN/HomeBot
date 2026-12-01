@@ -27,6 +27,8 @@ type Props = {
   itemId: number | null;
   /** When opened from a recurring instance, show options for this occurrence vs the whole series. */
   isRecurringInstance?: boolean;
+  /** True when this occurrence is already complete; completing it again logs no undo entry. */
+  isInstanceCompleted?: boolean;
   /** Canonical UTC slot from the range row (API key for per-instance actions). */
   instanceStartUtc?: string | null;
   /** Effective wall time for this occurrence (display override or canonical). */
@@ -38,13 +40,14 @@ type Props = {
   onClose: () => void;
   onChanged: () => void;
   onError: (message: string) => void;
-  onSuccess: (message: string) => void;
+  onSuccess: (message: string, undoLogged: boolean) => void;
 };
 
 export default function ItemDetailModal({
   open,
   itemId,
   isRecurringInstance,
+  isInstanceCompleted,
   instanceStartUtc,
   instanceWallClockUtc,
   initialTitle,
@@ -216,7 +219,7 @@ export default function ItemDetailModal({
           }
         }
         await patchCalendarRecurringInstance(token, actorUserId.trim(), itemId!, patchBody);
-        onSuccess("Saved this occurrence.");
+        onSuccess("Saved this occurrence.", true);
         onChanged();
         onClose();
       } catch (err) {
@@ -268,7 +271,7 @@ export default function ItemDetailModal({
             : { clearAssignedTo: true }),
         });
       }
-      onSuccess("Saved.");
+      onSuccess("Saved.", false);
       onChanged();
       onClose();
     } catch (err) {
@@ -292,7 +295,7 @@ export default function ItemDetailModal({
     setBusy("omit");
     try {
       await postCalendarOmitInstance(token, actorUserId.trim(), itemId!, instanceStartUtc.trim());
-      onSuccess("This occurrence was hidden.");
+      onSuccess("This occurrence was hidden.", true);
       onChanged();
       onClose();
     } catch (err) {
@@ -317,7 +320,7 @@ export default function ItemDetailModal({
     setBusy("clear");
     try {
       await deleteCalendarInstanceOverrides(token, actorUserId.trim(), itemId!, instanceStartUtc.trim());
-      onSuccess("This day's overrides were cleared.");
+      onSuccess("This day's overrides were cleared.", true);
       onChanged();
       onClose();
     } catch (err) {
@@ -332,13 +335,18 @@ export default function ItemDetailModal({
       onError("Set actorUserId in Settings, or open this event from the calendar grid.");
       return;
     }
-    if (!window.confirm("Mark only this day complete? The series stays active. You can Undo.")) {
+    // Already complete: no undo log is written, so do not offer an Undo in the copy either.
+    const confirmText = isInstanceCompleted
+      ? "Mark only this day complete? The series stays active."
+      : "Mark only this day complete? The series stays active. You can Undo.";
+    if (!window.confirm(confirmText)) {
       return;
     }
     setBusy("completeOne");
     try {
       await postCalendarCompleteInstance(token, actorUserId.trim(), itemId!, instanceStartUtc.trim());
-      onSuccess("This occurrence was marked complete.");
+      // Already complete: the server returns early without an undo log, so offer no Undo.
+      onSuccess("This occurrence was marked complete.", !isInstanceCompleted);
       onChanged();
       onClose();
     } catch (err) {
@@ -356,7 +364,7 @@ export default function ItemDetailModal({
     setBusy("complete");
     try {
       await postCalendarItemComplete(token, actorUserId.trim(), itemId!);
-      onSuccess(isRecurringInstance ? "Entire series marked complete." : "Marked complete.");
+      onSuccess(isRecurringInstance ? "Entire series marked complete." : "Marked complete.", true);
       onChanged();
       onClose();
     } catch (err) {
@@ -377,7 +385,7 @@ export default function ItemDetailModal({
     setBusy("delete");
     try {
       await deleteCalendarItem(token, actorUserId.trim(), itemId!);
-      onSuccess(isRecurringInstance ? "Series deleted." : "Deleted.");
+      onSuccess(isRecurringInstance ? "Series deleted." : "Deleted.", true);
       onChanged();
       onClose();
     } catch (err) {

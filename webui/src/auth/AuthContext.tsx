@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AuthLoginResponse } from "../api";
+import { rotateAuthEpoch, type AuthLoginResponse } from "../api";
 import {
   AUTH_ACCESS_REFRESHED_EVENT,
   AUTH_STORAGE_ACTOR,
@@ -66,6 +66,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const applyWebLogin = useMemo(
     () => (r: AuthLoginResponse) => {
+      // New login generation: a broadcast still in flight from the previous session is now stale.
+      rotateAuthEpoch();
+      // Write the token before the render effect so a request issued right after login sees it.
+      localStorage.setItem(AUTH_STORAGE_TOKEN, r.accessToken);
       setToken(r.accessToken);
       setActorUserId(r.discordUserId);
       setWebUsername(r.username);
@@ -80,6 +84,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearSession = useMemo(
     () => () => {
+      // Rotate too: an in-flight broadcast from the signed-out session must not be adopted.
+      rotateAuthEpoch();
+      // Drop the shared token at once so an in-flight 401 cannot refresh the old session.
+      localStorage.setItem(AUTH_STORAGE_TOKEN, "");
       setToken("");
       setActorUserId("");
       setWebUsername("");

@@ -18,7 +18,20 @@ if id homebot &>/dev/null; then
   chown homebot:homebot "$BK_DIR" 2>/dev/null || true
 fi
 
+stopped=0
+on_exit() {
+  local status
+  status=$?
+  if [[ "${stopped}" -eq 1 ]] && ! systemctl is-active --quiet "$SERVICE"; then
+    echo "Backup failed (exit ${status}); restarting ${SERVICE}..." >&2
+    systemctl start "$SERVICE" || echo "ERROR: could not restart ${SERVICE}; start it manually." >&2
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
+
 systemctl stop "$SERVICE"
+stopped=1
 
 stamp="$(date +%F-%H%M)"
 db="homebot.db"

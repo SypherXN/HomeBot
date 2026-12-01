@@ -66,26 +66,35 @@ function refreshTimeoutSignal(): AbortSignal | undefined {
 
 /** Cross-tab channel: a rotation in one tab is adopted by every other open tab. */
 const AUTH_BROADCAST_CHANNEL = "homebot-auth";
+export const AUTH_STORAGE_EPOCH = "homebot-auth-epoch";
+
+/**
+ * Starts a new login generation (login and sign-out). An in-flight refresh or 401 retry started
+ * under the old generation is discarded rather than adopted into the new one.
+ */
+export function rotateAuthEpoch(): string {
+  const epoch = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  localStorage.setItem(AUTH_STORAGE_EPOCH, epoch);
+  return epoch;
+}
 
 let authChannel: BroadcastChannel | null = null;
 
-/** Write a rotated pair and notify this tab's in-memory auth state. */
-function adoptRefreshedTokens(detail: AuthAccessRefreshedDetail): void {
-  localStorage.setItem(AUTH_STORAGE_TOKEN, detail.accessToken);
-  localStorage.setItem(AUTH_STORAGE_REFRESH, detail.refreshToken);
+function notifyRefreshedTokens(detail: AuthAccessRefreshedDetail): void {
   window.dispatchEvent(
     new CustomEvent<AuthAccessRefreshedDetail>(AUTH_ACCESS_REFRESHED_EVENT, { detail })
   );
 }
 
-/** Receivers only adopt; republishing here would ping-pong the pair between tabs. */
 function onAuthBroadcast(ev: MessageEvent<AuthAccessRefreshedDetail>): void {
   const d = ev.data;
-  if (typeof d?.accessToken !== "string" || typeof d?.refreshToken !== "string") return;
-  // Only a tab with a session may adopt a peer's rotation; otherwise a sign-out (which clears
-  // this key) could be undone by a peer, or a never-signed-in tab could gain a session.
-  if (!localStorage.getItem(AUTH_STORAGE_REFRESH)?.trim()) return;
-  adoptRefreshedTokens(d);
+  if (typeof d?.accessToken !== "string" || typeof d?.refreshToken !== "string" || !d.refreshToken) return;
+  // The sender already updated shared storage. A delayed message must never write it back, so
+  // adopt it only when the pair still matches storage; the tokens moving together on every
+  // rotation already rules out a stale pair from an older login.
+  if (d.refreshToken !== localStorage.getItem(AUTH_STORAGE_REFRESH) ||
+      d.accessToken !== localStorage.getItem(AUTH_STORAGE_TOKEN)) return;
+  notifyRefreshedTokens({ accessToken: d.accessToken, refreshToken: d.refreshToken });
 }
 
 /** Optional: browsers without BroadcastChannel just skip cross-tab adoption. */
@@ -101,19 +110,22 @@ function ensureAuthChannel(): BroadcastChannel | null {
 // Listen from module load so another tab's rotation is adopted before this tab refreshes.
 ensureAuthChannel();
 
-async function refreshAccessTokenOnce(): Promise<string | null> {
+async function refreshAccessTokenOnce(epoch: string | null): Promise<string | null> {
   const sentRefresh = localStorage.getItem(AUTH_STORAGE_REFRESH);
   const rt = sentRefresh?.trim();
-  if (!rt) return null;
+  if (!rt || epoch !== localStorage.getItem(AUTH_STORAGE_EPOCH)) return null;
   try {
     const r = await postAuthRefresh(rt, refreshTimeoutSignal());
     // Signed out or rotated by another context while the request was in flight: drop the response.
-    if (localStorage.getItem(AUTH_STORAGE_REFRESH) !== sentRefresh) return null;
+    if (epoch !== localStorage.getItem(AUTH_STORAGE_EPOCH) ||
+        localStorage.getItem(AUTH_STORAGE_REFRESH) !== sentRefresh) return null;
     const detail: AuthAccessRefreshedDetail = {
       accessToken: r.accessToken,
       refreshToken: r.refreshToken,
     };
-    adoptRefreshedTokens(detail);
+    localStorage.setItem(AUTH_STORAGE_TOKEN, detail.accessToken);
+    localStorage.setItem(AUTH_STORAGE_REFRESH, detail.refreshToken);
+    notifyRefreshedTokens(detail);
     try {
       ensureAuthChannel()?.postMessage(detail);
     } catch {
@@ -125,17 +137,17 @@ async function refreshAccessTokenOnce(): Promise<string | null> {
   }
 }
 
-let refreshInFlight: Promise<string | null> | null = null;
+let refreshInFlight: { epoch: string | null; pending: Promise<string | null> } | null = null;
 
-/** Concurrent 401 retries share one refresh; a failed refresh clears the gate and returns null. */
-function trySilentRefreshOnce(): Promise<string | null> {
-  if (!refreshInFlight) {
-    const pending = refreshAccessTokenOnce().finally(() => {
-      if (refreshInFlight === pending) refreshInFlight = null;
+/** Concurrent 401 retries for the same login share one refresh. */
+function trySilentRefreshOnce(epoch: string | null): Promise<string | null> {
+  if (refreshInFlight?.epoch !== epoch) {
+    const pending = refreshAccessTokenOnce(epoch).finally(() => {
+      if (refreshInFlight?.pending === pending) refreshInFlight = null;
     });
-    refreshInFlight = pending;
+    refreshInFlight = { epoch, pending };
   }
-  return refreshInFlight;
+  return refreshInFlight.pending;
 }
 
 function rateLimitUserMessage(retryAfterSec: number | undefined): string {
@@ -167,6 +179,13 @@ export async function apiJson<T>(path: string, options: ApiJsonOptions = {}): Pr
     Object.assign(headers, options.headers);
   }
 
+  const epoch = options.token && !options._authRetry &&
+    path.startsWith("/api/") && !path.startsWith("/api/auth/") &&
+    typeof localStorage !== "undefined"
+    ? localStorage.getItem(AUTH_STORAGE_EPOCH)
+    : undefined;
+  // An already-open tab may still send an old bearer after another tab signed in.
+  const canRefresh = epoch !== undefined && options.token === localStorage.getItem(AUTH_STORAGE_TOKEN);
   const response = await fetch(`${getApiBaseUrl()}${path}`, {
     method,
     headers,
@@ -174,15 +193,9 @@ export async function apiJson<T>(path: string, options: ApiJsonOptions = {}): Pr
     signal: options.signal,
   });
 
-  if (
-    response.status === 401 &&
-    options.token &&
-    !options._authRetry &&
-    path.startsWith("/api/") &&
-    !path.startsWith("/api/auth/")
-  ) {
-    const newTok = await trySilentRefreshOnce();
-    if (newTok) {
+  if (response.status === 401 && canRefresh && epoch === localStorage.getItem(AUTH_STORAGE_EPOCH)) {
+    const newTok = await trySilentRefreshOnce(epoch);
+    if (newTok && epoch === localStorage.getItem(AUTH_STORAGE_EPOCH)) {
       return apiJson<T>(path, { ...options, token: newTok, _authRetry: true });
     }
   }
