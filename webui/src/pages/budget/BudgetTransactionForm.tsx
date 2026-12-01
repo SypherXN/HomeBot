@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useSubmitLock } from "../../lib/useSubmitLock";
 import DiscordMemberSelect from "../../components/DiscordMemberSelect";
 import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster";
@@ -63,6 +63,8 @@ export default function BudgetTransactionForm({
   const [formMerchant, setFormMerchant] = useState("");
   const [formTags, setFormTags] = useState("");
   const [formCurrency, setFormCurrency] = useState("USD");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreId = useId();
   const [formAccountId, setFormAccountId] = useState("");
   const [transferToId, setTransferToId] = useState("");
   const [useSplits, setUseSplits] = useState(false);
@@ -81,6 +83,12 @@ export default function BudgetTransactionForm({
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const activeAccounts = accounts.filter((a) => a.isActive !== false);
+  const moreSummary = [
+    formType !== "transfer" && formReceiptUrl && "Receipt URL",
+    formType !== "transfer" && formTags && "Tags",
+    formType !== "transfer" && formCurrency !== "USD" && "Currency",
+    formNote && "Note",
+  ].filter(Boolean).join(", ");
 
   async function scanReceipt(file: File) {
     setOcrBusy(true);
@@ -520,11 +528,30 @@ export default function BudgetTransactionForm({
             </button>
             {ocrStatus && <span className="text-xs text-slate-400">{ocrStatus}</span>}
           </div>
+        </>
+      )}
+      <div>
+        <button
+          type="button"
+          aria-expanded={moreOpen}
+          aria-controls={moreId}
+          onClick={() => setMoreOpen((open) => !open)}
+          className="w-full rounded-lg hb-btn-soft px-3 py-2 text-left text-sm text-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
+        >
+          <span className="flex justify-between gap-2">
+            <span>More options</span>
+            <span aria-hidden="true">{moreOpen ? "−" : "+"}</span>
+          </span>
+          {!moreOpen && moreSummary && <span className="mt-1 block text-xs text-slate-300">Set: {moreSummary}</span>}
+        </button>
+        <div id={moreId} hidden={!moreOpen} className="space-y-3 pt-3">
+          {formType !== "transfer" && <>
           <input
             type="url"
             placeholder="Receipt URL (optional)"
             value={formReceiptUrl}
             onChange={(e) => setFormReceiptUrl(e.target.value)}
+            onInvalid={() => setMoreOpen(true)}
             className="w-full hb-input px-3 py-2 text-slate-100"
           />
           <input
@@ -542,14 +569,15 @@ export default function BudgetTransactionForm({
               className="mt-1 w-24 hb-input px-3 py-2 text-slate-100 uppercase"
             />
           </label>
-        </>
-      )}
-      <input
-        placeholder="Note"
-        value={formNote}
-        onChange={(e) => setFormNote(e.target.value)}
-        className="w-full hb-input px-3 py-2 text-slate-100"
-      />
+          </>}
+          <input
+            placeholder="Note"
+            value={formNote}
+            onChange={(e) => setFormNote(e.target.value)}
+            className="w-full hb-input px-3 py-2 text-slate-100"
+          />
+        </div>
+      </div>
       {formError && <p className="text-sm text-rose-300">{formError}</p>}
       <button
         type="submit"
