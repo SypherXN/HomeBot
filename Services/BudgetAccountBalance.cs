@@ -3,9 +3,13 @@ using Microsoft.Data.Sqlite;
 /// <summary>Applies or reverts budget account balance changes for income, expense, and transfer rows.</summary>
 public static class BudgetAccountBalance
 {
-    public static int ResolveDefaultAccountId(SqliteConnection conn)
+    public static int ResolveDefaultAccountId(SqliteConnection conn) => ResolveDefaultAccountId(conn, null);
+
+    public static int ResolveDefaultAccountId(SqliteConnection conn, SqliteTransaction? tx)
     {
         var cmd = conn.CreateCommand();
+        if (tx != null)
+            cmd.Transaction = tx;
         cmd.CommandText = "SELECT Id FROM BudgetAccounts WHERE IsActive=1 ORDER BY Id LIMIT 1";
         var v = cmd.ExecuteScalar();
         if (v == null)
@@ -17,59 +21,88 @@ public static class BudgetAccountBalance
         return v == null ? 1 : Convert.ToInt32(v);
     }
 
+    /// <summary>One signed movement on one account.</summary>
+    public readonly record struct BalanceEffect(int AccountId, double Delta);
+
+    /// <summary>
+    /// The single definition of what a row does to account balances. Apply, revert and the
+    /// reconciliation report all read it, so they cannot disagree. Deltas are cent-rounded; a row
+    /// with an unknown type has no effect. A row with no account falls back to
+    /// <paramref name="defaultAccountId"/>; a transfer without a destination has no effect.
+    /// </summary>
+    public static IEnumerable<BalanceEffect> EffectsOf(BudgetTransactionListItemModel row, int defaultAccountId)
+    {
+        var type = (row.Type ?? "").Trim();
+        if (type.Equals("transfer", StringComparison.OrdinalIgnoreCase))
+        {
+            if (row.TransferToAccountId is { } to)
+            {
+                yield return new BalanceEffect(row.AccountId ?? defaultAccountId, -BudgetMoney.Round(row.Amount));
+                yield return new BalanceEffect(to, BudgetMoney.Round(TransferReceivedAmount(row)));
+            }
+
+            yield break;
+        }
+
+        var delta = SignedAmount(type, row.Amount);
+        if (delta != 0)
+            yield return new BalanceEffect(row.AccountId ?? defaultAccountId, delta);
+    }
+
+    /// <summary>Signed, cent-rounded effect of one non-transfer row type (case-insensitive); 0 for unknown types.</summary>
+    internal static double SignedAmount(string? type, double amount)
+    {
+        var t = (type ?? "").Trim();
+        if (t.Equals("expense", StringComparison.OrdinalIgnoreCase))
+            return -BudgetMoney.Round(amount);
+        if (t.Equals("income", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("reimbursement", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("opening_balance", StringComparison.OrdinalIgnoreCase))
+            return BudgetMoney.Round(amount);
+        return 0d;
+    }
+
+    /// <summary>
+    /// Applies a new row's effect. Throws <see cref="ArgumentException"/> when a target account does
+    /// not exist, so the caller's transaction rolls back instead of saving a row whose money went nowhere.
+    /// </summary>
     public static void ApplyTransaction(
         SqliteConnection conn,
         SqliteTransaction tx,
         BudgetTransactionListItemModel row,
         int defaultAccountId)
     {
-        if (string.Equals(row.Type, "transfer", StringComparison.OrdinalIgnoreCase))
-        {
-            var from = row.AccountId ?? defaultAccountId;
-            if (row.TransferToAccountId is { } to)
-            {
-                ApplyDelta(conn, tx, from, "transfer_out", row.Amount);
-                ApplyDelta(conn, tx, to, "transfer_in", TransferReceivedAmount(row));
-            }
-
-            return;
-        }
-
-        if (string.Equals(row.Type, "expense", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "income", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "reimbursement", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "opening_balance", StringComparison.OrdinalIgnoreCase))
-        {
-            ApplyDelta(conn, tx, row.AccountId ?? defaultAccountId, row.Type, row.Amount);
-        }
+        foreach (var effect in EffectsOf(row, defaultAccountId))
+            AddToBalance(conn, tx, effect.AccountId, effect.Delta, mustExist: true);
     }
 
+    /// <summary>
+    /// Reverses a row's effect with the exact same deltas. A missing account is skipped, so a legacy
+    /// row that already points at nothing can still be deleted or undone. An edit of such a row
+    /// reverts tolerantly but re-applies strictly (<see cref="ApplyTransaction"/>): it is rejected
+    /// unless the edit moves the row onto an account that exists.
+    /// </summary>
     public static void RevertTransaction(
         SqliteConnection conn,
         SqliteTransaction tx,
         BudgetTransactionListItemModel row,
         int defaultAccountId)
     {
-        if (string.Equals(row.Type, "transfer", StringComparison.OrdinalIgnoreCase))
-        {
-            var from = row.AccountId ?? defaultAccountId;
-            if (row.TransferToAccountId is { } to)
-            {
-                ApplyDelta(conn, tx, from, "transfer_in", row.Amount);
-                ApplyDelta(conn, tx, to, "transfer_out", TransferReceivedAmount(row));
-            }
+        foreach (var effect in EffectsOf(row, defaultAccountId))
+            AddToBalance(conn, tx, effect.AccountId, -effect.Delta, mustExist: false);
+    }
 
-            return;
-        }
-
-        if (string.Equals(row.Type, "expense", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "income", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "reimbursement", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(row.Type, "opening_balance", StringComparison.OrdinalIgnoreCase))
+    /// <summary>Applies a single typed movement (used by the insert paths that already hold the row's pieces).</summary>
+    internal static void ApplyTyped(
+        SqliteConnection conn, SqliteTransaction tx, int accountId, string type, double amount)
+    {
+        var delta = type switch
         {
-            var reverseType = row.Type.Equals("expense", StringComparison.OrdinalIgnoreCase) ? "income" : "expense";
-            ApplyDelta(conn, tx, row.AccountId ?? defaultAccountId, reverseType, row.Amount);
-        }
+            "transfer_out" => -BudgetMoney.Round(amount),
+            "transfer_in" => BudgetMoney.Round(amount),
+            _ => SignedAmount(type, amount)
+        };
+        AddToBalance(conn, tx, accountId, delta, mustExist: true);
     }
 
     public static bool TryLoadTransaction(SqliteConnection conn, int id, out BudgetTransactionListItemModel row,
@@ -159,25 +192,21 @@ public static class BudgetAccountBalance
         return homeAmount * factor;
     }
 
-    private static void ApplyDelta(SqliteConnection conn, SqliteTransaction tx, int accountId, string type, double amount)
+    /// <summary>
+    /// Adds a cent-rounded delta and re-rounds the running balance to cents, so the stored balance
+    /// never carries binary float noise from repeated adds and reverts.
+    /// </summary>
+    private static void AddToBalance(
+        SqliteConnection conn, SqliteTransaction tx, int accountId, double delta, bool mustExist)
     {
-        var delta = type switch
-        {
-            "income" => amount,
-            "reimbursement" => amount,
-            "opening_balance" => amount,
-            "expense" => -amount,
-            "transfer_out" => -amount,
-            "transfer_in" => amount,
-            _ => 0d
-        };
         if (delta == 0) return;
 
-        var cmd = conn.CreateCommand();
+        using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "UPDATE BudgetAccounts SET CurrentBalance = CurrentBalance + $d WHERE Id=$id";
+        cmd.CommandText = "UPDATE BudgetAccounts SET CurrentBalance = ROUND(CurrentBalance + $d, 2) WHERE Id=$id";
         cmd.Parameters.AddWithValue("$d", delta);
         cmd.Parameters.AddWithValue("$id", accountId);
-        cmd.ExecuteNonQuery();
+        if (cmd.ExecuteNonQuery() == 0 && mustExist)
+            throw new ArgumentException($"Account {accountId} does not exist.");
     }
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 import ChartTouchShell from "../../components/ChartTouchShell";
-import { formatMoney } from "../../lib/budgetMoney";
+import { allocatePercents, formatMoney } from "../../lib/budgetMoney";
 
 export type BudgetPieSlice = {
   key: string;
@@ -18,10 +18,6 @@ type Props = {
   chartRef?: RefObject<HTMLDivElement | null>;
 };
 
-function pct(part: number, whole: number): number {
-  if (whole <= 0) return 0;
-  return (part / whole) * 100;
-}
 
 export default function BudgetPieChart({
   slices,
@@ -33,7 +29,10 @@ export default function BudgetPieChart({
 }: Props) {
   const clickTimerRef = useRef<number | null>(null);
   const lastPieTapRef = useRef<{ index: number; at: number } | null>(null);
-  const total = slices.reduce((sum, s) => sum + s.total, 0);
+  // Largest-remainder shares so the labels always add up to 100 (detail 1 decimal, legend whole).
+  const totals = slices.map((s) => s.total);
+  const detailPct = allocatePercents(totals, 1);
+  const legendPct = allocatePercents(totals, 0);
 
   useEffect(() => {
     return () => {
@@ -113,7 +112,7 @@ export default function BudgetPieChart({
       {selected ? (
         <div className="rounded-lg border border-blue-500/30 bg-blue-950/30 px-3 py-2 text-center">
           <p className="text-sm font-medium text-blue-100">
-            {selected.label} · {pct(selected.total, total).toFixed(1)}%
+            {selected.label} · {((selectedIndex != null ? detailPct[selectedIndex] : 0) ?? 0).toFixed(1)}%
           </p>
           <p className="text-xs text-blue-200/80">${formatMoney(selected.total)}</p>
         </div>
@@ -124,7 +123,7 @@ export default function BudgetPieChart({
       <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
         {slices.map((slice, i) => {
           const active = selectedIndex === i;
-          const share = pct(slice.total, total);
+          const share = legendPct[i] ?? 0;
           return (
             <li key={slice.key}>
               <button

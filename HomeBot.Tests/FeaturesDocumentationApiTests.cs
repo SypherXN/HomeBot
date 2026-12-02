@@ -416,6 +416,60 @@ public sealed class FeaturesDocumentationApiTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(bad)).StatusCode);
     }
 
+    private async Task<HttpResponseMessage> PostBudgetHookAsync(object body)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Post, $"/api/hooks/budget/expense?actorUserId={Actor}")
+        {
+            Content = JsonContent.Create(body),
+        };
+        req.Headers.Add("X-HomeBot-Webhook-Secret", WebhookSecret);
+        return await _client.SendAsync(req);
+    }
+
+    private long BudgetTransactionCount()
+    {
+        using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM BudgetTransactions";
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private double AccountBalance(int accountId) =>
+        _services.GetRequiredService<BudgetService>().GetAccounts(activeOnly: false)
+            .Single(a => a.Id == accountId).CurrentBalance;
+
+    [Theory]
+    [InlineData("transfer", "10")]
+    [InlineData("debit", "10")]
+    [InlineData("expense", "abc")]
+    [InlineData("expense", "0")]
+    public async Task Budget_webhook_rejects_bad_type_or_amount_with_400_and_leaves_nothing_behind(string type, string amount)
+    {
+        var accountId = _services.GetRequiredService<BudgetService>().GetAccounts()[0].Id;
+        var before = BudgetTransactionCount();
+
+        var res = await PostBudgetHookAsync(new { type, amountInput = amount, accountId });
+
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Equal("validation_error", (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        Assert.Equal(before, BudgetTransactionCount());
+        Assert.Equal(0, AccountBalance(accountId));
+    }
+
+    [Fact]
+    public async Task Budget_webhook_accepts_a_mixed_case_type_and_moves_the_balance()
+    {
+        var accountId = _services.GetRequiredService<BudgetService>().GetAccounts()[0].Id;
+
+        var res = await PostBudgetHookAsync(new { type = "Expense", amountInput = "12.50", accountId });
+
+        res.EnsureSuccessStatusCode();
+        Assert.Equal(-12.5, AccountBalance(accountId));
+        var report = _services.GetRequiredService<BudgetService>().ReconcileAccountBalances();
+        Assert.True(report.IsBalanced);
+    }
+
     [Fact]
     public async Task Household_report_and_audit_log()
     {

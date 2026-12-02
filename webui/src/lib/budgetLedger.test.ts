@@ -48,4 +48,13 @@ describe("groupBudgetTransactionsByDay", () => {
     expect(groups[0].spent).toBe(20);
     expect(groups[0].rows).toHaveLength(2);
   });
+
+  it("sums a day's expenses in whole cents without float drift", () => {
+    const groups = groupBudgetTransactionsByDay([
+      tx({ id: 1, amount: 0.1 }),
+      tx({ id: 2, amount: 0.2 }),
+      tx({ id: 3, amount: 0.1 }),
+    ]);
+    expect(groups[0].spent).toBe(0.4);
+  });
 });

@@ -10,7 +10,7 @@ import { useToasts } from "../components/toastContext";
 import { validActorId } from "../lib/validation";
 import { titleCase } from "../lib/titleCase";
 import { layerForAssignee } from "../lib/personLayers";
-import { formatMoney, formatMonthLong } from "../lib/budgetMoney";
+import { formatMoney, formatMonthLong, sumMoney } from "../lib/budgetMoney";
 import { AWAITING_REPAYMENT_CATEGORY_KEY } from "../lib/budgetShares";
 import { budgetDayLabel, groupBudgetTransactionsByDay } from "../lib/budgetLedger";
 import MonthPickerField from "../components/MonthPickerField";
@@ -545,7 +545,7 @@ export default function BudgetPage() {
     return chartColors[index % chartColors.length];
   }
 
-  const envelopeSpent = useMemo(() => envelopes.reduce((sum, e) => sum + e.actualAmount, 0), [envelopes]);
+  const envelopeSpent = useMemo(() => sumMoney(envelopes.map((e) => e.actualAmount)), [envelopes]);
 
   const daysLeft = useMemo(() => {
     const [y, m] = month.split("-").map(Number);

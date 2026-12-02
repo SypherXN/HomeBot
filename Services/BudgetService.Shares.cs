@@ -28,7 +28,7 @@ public partial class BudgetService
             .Count();
         return new BudgetSharesOverviewModel
         {
-            OutstandingTotal = open.Sum(c => c.Remaining),
+            OutstandingTotal = BudgetMoney.Sum(open, c => c.Remaining),
             OutstandingPeopleCount = people,
             Open = open,
             Reimbursed = reimbursed,
@@ -289,9 +289,9 @@ public partial class BudgetService
                     .ToList();
                 t.ShareSummary = new BudgetTransactionShareSummaryModel
                 {
-                    Owed = expenseCharges.Sum(c => c.Amount),
-                    Received = expenseCharges.Sum(c => c.PaidAmount),
-                    Remaining = expenseCharges.Where(c => c.Status == "open").Sum(c => c.Remaining),
+                    Owed = BudgetMoney.Sum(expenseCharges, c => c.Amount),
+                    Received = BudgetMoney.Sum(expenseCharges, c => c.PaidAmount),
+                    Remaining = BudgetMoney.Sum(expenseCharges.Where(c => c.Status == "open"), c => c.Remaining),
                     Charges = expenseCharges,
                     Payments = relatedPayments
                 };
@@ -301,7 +301,7 @@ public partial class BudgetService
             {
                 var summary = t.ShareSummary ?? new BudgetTransactionShareSummaryModel();
                 summary.Payments = incomePayments;
-                summary.Received = incomePayments.Sum(p => p.Amount);
+                summary.Received = BudgetMoney.Sum(incomePayments, p => p.Amount);
                 t.ShareSummary = summary;
             }
         }
@@ -323,7 +323,7 @@ public partial class BudgetService
         {
             var amount = reader.GetDouble(4);
             var paid = reader.GetDouble(6);
-            var remaining = Math.Max(0, amount - paid);
+            var remaining = Math.Max(0, BudgetMoney.Round(amount - paid));
             ulong? owedBy = reader.IsDBNull(2) ? null : (ulong)reader.GetInt64(2);
             if (owedBy == 0) owedBy = null;
             var label = reader.GetString(3);
@@ -336,7 +336,7 @@ public partial class BudgetService
                 OwedByUserId = owedBy,
                 OwedByLabel = label,
                 Amount = amount,
-                PaidAmount = paid,
+                PaidAmount = BudgetMoney.Round(paid),
                 Remaining = remaining,
                 Status = reader.GetString(5),
                 Merchant = reader.IsDBNull(7) ? null : reader.GetString(7),
@@ -419,8 +419,8 @@ public partial class BudgetService
                 OwedByUserId = owedBy,
                 OwedByLabel = label,
                 Amount = amount,
-                PaidAmount = paid,
-                Remaining = Math.Max(0, amount - paid),
+                PaidAmount = BudgetMoney.Round(paid),
+                Remaining = Math.Max(0, BudgetMoney.Round(amount - paid)),
                 Status = reader.GetString(5),
                 Merchant = reader.IsDBNull(7) ? null : reader.GetString(7),
                 ExpenseDate = reader.IsDBNull(8) ? null : reader.GetString(8),

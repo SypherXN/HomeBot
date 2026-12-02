@@ -3,7 +3,7 @@ import MemberIdField from "../../components/MemberIdField";
 import Sheet from "../../components/Sheet";
 import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster";
 import { memberPickerLabel } from "../../lib/memberDisplay";
-import { isIncomeLikeType } from "../../lib/budgetMoney";
+import { isIncomeLikeType, roundMoney, sumMoney } from "../../lib/budgetMoney";
 import { DATE_FIELD_WRAP_CLASS, FORM_INPUT_CLASS } from "../../lib/formField";
 import { transferReceivedAmount } from "../../lib/budgetTransfer";
 import AccountSelect from "./AccountSelect";
@@ -316,8 +316,8 @@ export default function BudgetTransactionEditModal({
             <div className="space-y-2 rounded border border-slate-700 p-2">
               {(() => {
                 const total = Number(amount) || 0;
-                const sum = splits.reduce((acc, s) => acc + (Number(s.amount) || 0), 0);
-                const remaining = total - sum;
+                const sum = sumMoney(splits.map((s) => Number(s.amount) || 0));
+                const remaining = roundMoney(total - sum);
                 return total > 0 ? (
                   <p className={`text-xs ${Math.abs(remaining) > 0.005 ? "text-amber-300" : "text-emerald-300"}`}>
                     {Math.abs(remaining) > 0.005

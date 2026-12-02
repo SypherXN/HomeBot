@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { getBudgetTaxSummary, type BudgetTaxSummaryLine } from "../../api";
+import { sumMoney } from "../../lib/budgetMoney";
 import { titleCase } from "../../lib/titleCase";
 
 function formatMoney(n: number): string {
@@ -27,7 +28,7 @@ export default function BudgetTaxSummary({ token }: Props) {
     }
   }
 
-  const total = lines.reduce((s, l) => s + l.total, 0);
+  const total = sumMoney(lines.map((l) => l.total));
 
   return (
     <section className="hb-card p-4">

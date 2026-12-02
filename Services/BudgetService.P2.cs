@@ -14,7 +14,9 @@ public partial class BudgetService
         conn.Open();
         using var tx = conn.BeginTransaction();
 
-        var amount = NormalizeOpeningBalanceAmount(conn, tx, accountId, EvaluateAmount(amountInput));
+        if (!TryEvaluateAmount(amountInput, out var entered))
+            throw new ArgumentException("Opening balance is not a valid number.");
+        var amount = NormalizeOpeningBalanceAmount(conn, tx, accountId, entered);
 
         var existingId = FindOpeningBalanceTransactionId(conn, tx, accountId);
         if (existingId is { } id)

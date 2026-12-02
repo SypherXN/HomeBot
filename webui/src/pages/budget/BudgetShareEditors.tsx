@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster";
-import { formatMoney } from "../../lib/budgetMoney";
+import { formatMoney, sumMoney } from "../../lib/budgetMoney";
 import { guestNamesFromCharges, uniqueGuestNames } from "../../lib/sharePerson";
 import {
   chargedTotal,
@@ -270,7 +270,7 @@ export function BudgetReimbursementEditor({
     return [...byId.entries()].map(([chargeId, meta]) => ({ chargeId, ...meta }));
   }, [charges, existingPayments]);
 
-  const applied = drafts.reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
+  const applied = sumMoney(drafts.map((d) => Number(d.amount) || 0));
 
   function amountFor(chargeId: number): string {
     return drafts.find((d) => d.chargeId === chargeId)?.amount ?? "";

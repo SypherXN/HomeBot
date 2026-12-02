@@ -21,6 +21,10 @@ public static class BudgetApiRegistration
             return Results.Ok(root.GetRequiredService<BudgetService>().GetAccounts(activeOnly: !includeInactive));
         });
 
+        // Read-only audit of stored balances against transaction history. Never repairs anything.
+        app.MapGet("/api/budget/accounts/reconciliation", () =>
+            Results.Ok(root.GetRequiredService<BudgetService>().ReconcileAccountBalances()));
+
         app.MapGet("/api/budget/tags", () => Results.Ok(root.GetRequiredService<BudgetService>().GetAllTags()));
 
         app.MapGet("/api/budget/merchants", () => Results.Ok(root.GetRequiredService<BudgetService>().GetMerchants()));

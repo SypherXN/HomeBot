@@ -8,6 +8,7 @@ import {
   type BudgetTaxSummaryLine,
   type BudgetTrendPoint,
 } from "../../api";
+import { sumMoney } from "../../lib/budgetMoney";
 import { titleCase } from "../../lib/titleCase";
 
 function formatMoney(n: number): string {
@@ -62,7 +63,7 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
     void load();
   }, [load]);
 
-  const taxTotal = taxLines.reduce((s, l) => s + l.total, 0);
+  const taxTotal = sumMoney(taxLines.map((l) => l.total));
 
   const trendByMonth = new Map<string, number>();
   for (const t of trends) {

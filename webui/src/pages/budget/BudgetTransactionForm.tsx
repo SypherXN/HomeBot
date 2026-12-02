@@ -5,7 +5,7 @@ import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster"
 import { memberPickerLabel } from "../../lib/memberDisplay";
 import { useMerchantSuggestions } from "../../hooks/useMerchantSuggestions";
 import { defaultTransactionDateForMonth } from "../../lib/budgetTransactionDate";
-import { formatMoney } from "../../lib/budgetMoney";
+import { formatMoney, roundMoney, sumMoney } from "../../lib/budgetMoney";
 import { parseReceiptText } from "../../lib/receiptOcr";
 import {
   postBudgetTransaction,
@@ -126,8 +126,8 @@ export default function BudgetTransactionForm({
   }
 
   const total = Number(formAmount) || 0;
-  const splitSum = splits.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
-  const splitRemaining = total - splitSum;
+  const splitSum = sumMoney(splits.map((s) => Number(s.amount) || 0));
+  const splitRemaining = roundMoney(total - splitSum);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();

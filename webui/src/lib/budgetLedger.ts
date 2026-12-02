@@ -1,4 +1,5 @@
 import type { BudgetTransactionListItem } from "../api";
+import { sumMoney } from "./budgetMoney";
 import { titleCase } from "./titleCase";
 
 export function humanizeBudgetTxType(type: string): string {
@@ -36,6 +37,6 @@ export function groupBudgetTransactionsByDay(
   return [...groups.entries()].map(([day, rows]) => ({
     day,
     rows,
-    spent: rows.filter((r) => r.type === "expense").reduce((s, r) => s + r.amount, 0),
+    spent: sumMoney(rows.filter((r) => r.type === "expense").map((r) => r.amount)),
   }));
 }

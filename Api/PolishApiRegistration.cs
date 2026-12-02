@@ -109,25 +109,33 @@ public static class WebhooksApiRegistration
 
             var budget = root.GetRequiredService<BudgetService>();
             var created = true;
-            var id = budget.CreateTransaction(
-                body.Type ?? "expense",
-                body.AmountInput,
-                body.CategoryId,
-                body.SpentByUserId,
-                body.TransactionDate ?? DateTime.UtcNow.ToString("yyyy-MM-dd"),
-                body.Note,
-                body.ReceiptUrl,
-                body.Merchant,
-                body.AccountId,
-                body.IsPending,
-                body.Currency ?? "USD",
-                body.ExchangeRateToHome <= 0 ? 1 : body.ExchangeRateToHome,
-                body.Splits,
-                body.Tags,
-                actor,
-                submitKey: BudgetApiRegistration.IdempotencyKey(http),
-                collapseAccidentalDuplicate: true,
-                createdCallback: value => created = value);
+            int id;
+            try
+            {
+                id = budget.CreateTransaction(
+                    body.Type ?? "expense",
+                    body.AmountInput,
+                    body.CategoryId,
+                    body.SpentByUserId,
+                    body.TransactionDate ?? DateTime.UtcNow.ToString("yyyy-MM-dd"),
+                    body.Note,
+                    body.ReceiptUrl,
+                    body.Merchant,
+                    body.AccountId,
+                    body.IsPending,
+                    body.Currency ?? "USD",
+                    body.ExchangeRateToHome <= 0 ? 1 : body.ExchangeRateToHome,
+                    body.Splits,
+                    body.Tags,
+                    actor,
+                    submitKey: BudgetApiRegistration.IdempotencyKey(http),
+                    collapseAccidentalDuplicate: true,
+                    createdCallback: value => created = value);
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResults.BadRequest(ex.Message, "validation_error");
+            }
 
             if (created)
             {

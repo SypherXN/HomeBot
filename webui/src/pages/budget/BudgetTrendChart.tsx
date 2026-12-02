@@ -11,6 +11,7 @@ import {
 } from "recharts";
 import type { BudgetTrendPoint } from "../../api";
 import ChartTouchShell from "../../components/ChartTouchShell";
+import { roundMoney, sumMoney } from "../../lib/budgetMoney";
 import { useTheme } from "../../theme/ThemeProvider";
 
 function formatMoney(n: number): string {
@@ -29,17 +30,17 @@ export default function BudgetTrendChart({ trends }: Props) {
     const catByMonth = new Map<string, Map<string, number>>();
 
     for (const t of trends) {
-      monthTotals.set(t.month, (monthTotals.get(t.month) ?? 0) + t.total);
+      monthTotals.set(t.month, roundMoney((monthTotals.get(t.month) ?? 0) + t.total));
       if (!catByMonth.has(t.label)) catByMonth.set(t.label, new Map());
       const m = catByMonth.get(t.label)!;
-      m.set(t.month, (m.get(t.month) ?? 0) + t.total);
+      m.set(t.month, roundMoney((m.get(t.month) ?? 0) + t.total));
     }
 
     const months = [...monthTotals.keys()].sort();
     const totals = months.map((month) => ({ month, total: monthTotals.get(month) ?? 0 }));
 
     const topLabels = [...catByMonth.entries()]
-      .map(([label, map]) => ({ label, sum: [...map.values()].reduce((a, b) => a + b, 0) }))
+      .map(([label, map]) => ({ label, sum: sumMoney(map.values()) }))
       .sort((a, b) => b.sum - a.sum)
       .slice(0, 3)
       .map((x) => x.label);

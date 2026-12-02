@@ -26,16 +26,40 @@ public partial class BudgetService
         }
     }
 
-    public static double EvaluateAmount(string input)
+    /// <summary>
+    /// Evaluates an amount expression and rounds it to cents (half away from zero), so every stored
+    /// amount is a whole number of cents. Unparseable or non-finite input returns 0.
+    /// </summary>
+    public static double EvaluateAmount(string input) =>
+        TryEvaluateAmount(input, out var amount) ? amount : 0;
+
+    /// <summary>Like <see cref="EvaluateAmount"/> but tells a typo apart from a real zero.</summary>
+    public static bool TryEvaluateAmount(string? input, out double amount)
     {
+        amount = 0;
+        if (string.IsNullOrWhiteSpace(input))
+            return false;
         try
         {
-            return Convert.ToDouble(new System.Data.DataTable().Compute(input.Trim(), ""));
+            var value = Convert.ToDouble(new System.Data.DataTable().Compute(input.Trim(), ""));
+            if (!double.IsFinite(value))
+                return false;
+            amount = BudgetMoney.Round(value);
+            return true;
         }
         catch
         {
-            return 0;
+            return false;
         }
+    }
+
+    /// <summary>Trimmed lower-case type; only the three types a person can enter by hand are accepted.</summary>
+    internal static string NormalizeTransactionType(string? type)
+    {
+        var t = (type ?? "").Trim().ToLowerInvariant();
+        if (t is "expense" or "income" or "reimbursement")
+            return t;
+        throw new ArgumentException("Type must be expense, income or reimbursement.");
     }
 
     private int GetPageSize(SqliteConnection conn, SqliteTransaction? tx = null)

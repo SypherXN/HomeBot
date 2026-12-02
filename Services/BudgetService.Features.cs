@@ -34,11 +34,12 @@ public partial class BudgetService
                 AccountType = reader.GetString(2),
                 Currency = reader.GetString(3),
                 CreditLimit = reader.IsDBNull(4) ? null : reader.GetDouble(4),
-                CurrentBalance = reader.GetDouble(5),
+                // Display value is whole cents even if an older row carries float noise.
+                CurrentBalance = BudgetMoney.Round(reader.GetDouble(5)),
                 IsActive = reader.GetInt64(6) != 0,
                 Color = reader.IsDBNull(7) ? null : reader.GetString(7),
                 OpeningBalanceTransactionId = reader.IsDBNull(8) ? null : reader.GetInt32(8),
-                OpeningBalanceAmount = reader.IsDBNull(9) ? null : reader.GetDouble(9),
+                OpeningBalanceAmount = reader.IsDBNull(9) ? null : BudgetMoney.Round(reader.GetDouble(9)),
                 OpeningBalanceDate = reader.IsDBNull(10) ? null : reader.GetString(10),
                 SortOrder = reader.IsDBNull(11) ? 0 : reader.GetInt32(11)
             });
@@ -283,7 +284,10 @@ public partial class BudgetService
         int? accountId,
         ulong actor)
     {
-        var amount = EvaluateAmount(amountInput);
+        // A rule that can never post would otherwise be stored and fail on every tick.
+        type = NormalizeRecurringType(type);
+        if (!TryEvaluateAmount(amountInput, out var amount) || amount <= 0)
+            throw new ArgumentException("Amount must be a positive number.");
         using var conn = _db.GetConnection();
         conn.Open();
         var cmd = conn.CreateCommand();
@@ -305,6 +309,15 @@ public partial class BudgetService
         var id = ReadLastId(conn);
         Audit(actor, "recurring", id, "create");
         return id;
+    }
+
+    /// <summary>Recurring rules post plain expenses or income; reimbursements need share payments and transfers need two accounts.</summary>
+    private static string NormalizeRecurringType(string? type)
+    {
+        var t = (type ?? "").Trim().ToLowerInvariant();
+        if (t is "expense" or "income")
+            return t;
+        throw new ArgumentException("Recurring type must be expense or income.");
     }
 
     /// <summary>Actor recorded in <c>BudgetAuditLog</c> for rows the system creates on a schedule.</summary>
@@ -364,17 +377,49 @@ public partial class BudgetService
             return false;
 
         var amountInput = rule.AmountInput ?? rule.Amount.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var amount = EvaluateAmount(amountInput);
-        if (amount <= 0)
-            throw new ArgumentException("Amount must be positive.");
+        string ruleType;
+        string? invalidReason = null;
+        try
+        {
+            ruleType = NormalizeRecurringType(rule.Type);
+        }
+        catch (ArgumentException)
+        {
+            ruleType = rule.Type;
+            invalidReason = $"type '{rule.Type}' is not expense or income";
+        }
 
-        var accId = IsIncomeLikeType(rule.Type)
+        var amount = EvaluateAmount(amountInput);
+        if (invalidReason == null && amount <= 0)
+            invalidReason = $"amount '{amountInput}' is not a positive number";
+
+        if (invalidReason != null)
+        {
+            // A rule that can never post would fail on every tick and never advance. Turn it off
+            // (visible in the rules list and the audit log) and charge nothing; it can be fixed
+            // and re-enabled by editing it.
+            using (var off = conn.CreateCommand())
+            {
+                off.Transaction = tx;
+                off.CommandText = "UPDATE BudgetRecurring SET IsActive=0 WHERE Id=$id AND IsActive=1";
+                off.Parameters.AddWithValue("$id", ruleId);
+                off.ExecuteNonQuery();
+            }
+
+            AuditInTransaction(conn, tx, SystemActorId, "recurring", ruleId, "deactivated_invalid",
+                new { reason = invalidReason, dueDate = expectedDueDate });
+            tx.Commit();
+            Console.WriteLine($"[HomeBot Budget] Recurring rule {ruleId} deactivated, nothing charged: {invalidReason}.");
+            return false;
+        }
+
+        var accId = IsIncomeLikeType(ruleType)
             ? rule.AccountId ?? FindDefaultDepositAccountId(conn) ?? GetDefaultAccountId(conn)
             : rule.AccountId ?? GetDefaultAccountId(conn);
         var categoryId = rule.CategoryId ?? ResolveCategoryFromRules(rule.Merchant, rule.Note);
 
         var transactionId = InsertTransactionRows(
-            conn, tx, rule.Type, amount, amountInput, categoryId, rule.SpentByUserId, accId,
+            conn, tx, ruleType, amount, amountInput, categoryId, rule.SpentByUserId, accId,
             rule.Note, null, rule.Merchant, today, false, "USD", 1, null, null, null, null);
 
         if (!DateTime.TryParse(rule.NextRunDate, out var next))
@@ -608,7 +653,8 @@ public partial class BudgetService
         var cmd = conn.CreateCommand();
         if (!string.IsNullOrWhiteSpace(amountInput))
         {
-            var amt = EvaluateAmount(amountInput);
+            if (!TryEvaluateAmount(amountInput, out var amt) || amt <= 0)
+                throw new ArgumentException("Amount must be a positive number.");
             sets.Add("Amount=$amt");
             sets.Add("AmountInput=$input");
             cmd.Parameters.AddWithValue("$amt", amt);

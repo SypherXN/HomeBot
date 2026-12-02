@@ -8,14 +8,14 @@ public partial class BudgetService
     {
         var m = NormalizeMonth(month);
         var rows = FilterExpenseIncomeRows(m, spentByUserId, categoryId, scope);
-        var income = rows.Where(r => r.Type == "income").Sum(r => r.HomeAmount);
-        var expenses = rows.Where(r => r.Type == "expense").Sum(r => r.HomeAmount);
+        var income = BudgetMoney.Sum(rows.Where(r => r.Type == "income"), r => r.HomeAmount);
+        var expenses = BudgetMoney.Sum(rows.Where(r => r.Type == "expense"), r => r.HomeAmount);
         return new BudgetMonthSummaryModel
         {
             Month = m,
             TotalIncome = income,
             TotalExpenses = expenses,
-            Net = income - expenses
+            Net = BudgetMoney.Round(income - expenses)
         };
     }
 
@@ -25,18 +25,19 @@ public partial class BudgetService
         var groups = FilterExpenseIncomeRows(m, spentByUserId, null, scope)
             .Where(r => r.Type == "expense")
             .GroupBy(r => (r.CategoryId, r.CategoryLabel))
-            .Select(g => new { g.Key.CategoryId, g.Key.CategoryLabel, Total = g.Sum(x => x.HomeAmount) })
+            .Select(g => new { g.Key.CategoryId, g.Key.CategoryLabel, Total = BudgetMoney.Sum(g, x => x.HomeAmount) })
             .Where(x => x.Total > 0)
             .OrderByDescending(x => x.Total)
             .ToList();
 
-        var sum = groups.Sum(x => x.Total);
-        return groups.Select(g => new BudgetSummarySliceModel
+        // Largest-remainder shares: the slices always total exactly 100.0.
+        var percents = BudgetMoney.AllocatePercents(groups.Select(x => x.Total).ToList());
+        return groups.Select((g, i) => new BudgetSummarySliceModel
         {
             Key = g.CategoryId?.ToString() ?? "0",
             Label = g.CategoryLabel ?? "Uncategorized",
             Total = g.Total,
-            Percent = sum > 0 ? Math.Round(g.Total / sum * 100, 1) : 0
+            Percent = percents[i]
         }).ToList();
     }
 
@@ -49,19 +50,19 @@ public partial class BudgetService
             .Select(g => new
             {
                 UserId = g.Key,
-                Total = g.Sum(x => x.HomeAmount)
+                Total = BudgetMoney.Sum(g, x => x.HomeAmount)
             })
             .Where(x => x.Total > 0)
             .OrderByDescending(x => x.Total)
             .ToList();
 
-        var sum = groups.Sum(x => x.Total);
-        return groups.Select(g => new BudgetSummarySliceModel
+        var percents = BudgetMoney.AllocatePercents(groups.Select(x => x.Total).ToList());
+        return groups.Select((g, i) => new BudgetSummarySliceModel
         {
             Key = g.UserId.ToString(),
             Label = HouseholdIdentity.MemberLabel(g.UserId),
             Total = g.Total,
-            Percent = sum > 0 ? Math.Round(g.Total / sum * 100, 1) : 0
+            Percent = percents[i]
         }).ToList();
     }
 
@@ -179,7 +180,9 @@ public partial class BudgetService
             return;
         if (filterCat.HasValue && categoryId != filterCat)
             return;
-        list.Add(new ExpenseRow(type, categoryId, categoryLabel, spentByUserId, homeAmount));
+        // The one rounding boundary for reports: each line is whole cents, so every total built
+        // from these lines (month, category, user, envelope, tax) adds up to what is displayed.
+        list.Add(new ExpenseRow(type, categoryId, categoryLabel, spentByUserId, BudgetMoney.Round(homeAmount)));
     }
 
     public List<BudgetEnvelopeModel> GetEnvelopes(string month, ulong? spentByUserId)
@@ -212,7 +215,7 @@ public partial class BudgetService
                 TargetAmount = target,
                 LeaveAmount = leaveAmount,
                 ActualAmount = actual,
-                Remaining = target - actual,
+                Remaining = BudgetMoney.Round(target - actual),
                 PercentUsed = target > 0 ? Math.Round(actual / target * 100, 1) : 0
             });
         }
@@ -222,9 +225,10 @@ public partial class BudgetService
 
     private double SumCategoryExpenses(string month, int categoryId, ulong? spentByUserId)
     {
-        return FilterExpenseIncomeRows(month, spentByUserId, categoryId, null)
-            .Where(r => r.Type == "expense" && r.CategoryId == categoryId)
-            .Sum(r => r.HomeAmount);
+        return BudgetMoney.Sum(
+            FilterExpenseIncomeRows(month, spentByUserId, categoryId, null)
+                .Where(r => r.Type == "expense" && r.CategoryId == categoryId),
+            r => r.HomeAmount);
     }
 
     public void SetEnvelope(string month, int categoryId, double targetAmount, ulong actor, double leaveAmount = 0)
@@ -364,13 +368,13 @@ public partial class BudgetService
         cmd.Parameters.AddWithValue("$m", month);
         var planned = cmd.ExecuteScalar();
         var plannedAmt = planned == null ? 0 : Convert.ToDouble(planned);
-        var allocated = GetEnvelopes(month, null).Sum(e => e.TargetAmount);
+        var allocated = BudgetMoney.Sum(GetEnvelopes(month, null), e => e.TargetAmount);
         return new BudgetIncomePlanModel
         {
             Month = month,
             PlannedAmount = plannedAmt,
             AllocatedEnvelopes = allocated,
-            AvailableToBudget = plannedAmt - allocated
+            AvailableToBudget = BudgetMoney.Round(plannedAmt - allocated)
         };
     }
 
@@ -411,7 +415,7 @@ public partial class BudgetService
                 CategoryId = catId,
                 CategoryName = s.Label,
                 MonthToDate = s.Total,
-                ProjectedMonthEnd = Math.Round(s.Total * factor, 2),
+                ProjectedMonthEnd = BudgetMoney.Round(s.Total * factor),
                 EnvelopeTarget = env?.TargetAmount
             };
         }).ToList();
@@ -474,7 +478,7 @@ public partial class BudgetService
                 if (!row.CategoryId.HasValue || !lines.ContainsKey(row.CategoryId.Value))
                     continue;
                 var cur = lines[row.CategoryId.Value];
-                lines[row.CategoryId.Value] = (cur.Name, cur.Total + row.HomeAmount);
+                lines[row.CategoryId.Value] = (cur.Name, BudgetMoney.Round(cur.Total + row.HomeAmount));
             }
         }
 

@@ -204,6 +204,54 @@ public sealed class BudgetApiTests : IDisposable
     }
 
     [Fact]
+    public async Task Reconciliation_endpoint_is_read_only_and_a_mixed_case_type_does_not_drift()
+    {
+        var accounts = await _client.GetFromJsonAsync<JsonElement>("/api/budget/accounts");
+        var accountId = accounts[0].GetProperty("id").GetInt32();
+
+        var create = await _client.PostAsJsonAsync(
+            $"/api/budget/transactions?actorUserId={Actor}",
+            new
+            {
+                type = "Expense",
+                amountInput = "40",
+                accountId,
+                spentByUserId = Actor.ToString(),
+                transactionDate = "2026-03-01"
+            });
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+        var id = (await create.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+
+        var report = await _client.GetFromJsonAsync<JsonElement>("/api/budget/accounts/reconciliation");
+        Assert.True(report.GetProperty("isBalanced").GetBoolean());
+        var row = report.GetProperty("accounts").EnumerateArray().Single(a => a.GetProperty("accountId").GetInt32() == accountId);
+        Assert.Equal(-40, row.GetProperty("storedBalance").GetDouble());
+        Assert.Equal(-40, row.GetProperty("expectedBalance").GetDouble());
+
+        var delete = await _client.DeleteAsync($"/api/budget/transactions/{id}?actorUserId={Actor}");
+        delete.EnsureSuccessStatusCode();
+        var after = await _client.GetFromJsonAsync<JsonElement>("/api/budget/accounts/reconciliation");
+        Assert.True(after.GetProperty("isBalanced").GetBoolean());
+        var balance = (await _client.GetFromJsonAsync<JsonElement>("/api/budget/accounts"))[0].GetProperty("currentBalance").GetDouble();
+        Assert.Equal(0, balance);
+
+        // GET only: the endpoint offers no way to write.
+        var post = await _client.PostAsJsonAsync("/api/budget/accounts/reconciliation", new { });
+        Assert.NotEqual(HttpStatusCode.OK, post.StatusCode);
+    }
+
+    [Fact]
+    public async Task Unauthenticated_reconciliation_request_is_rejected()
+    {
+        using var anonymous = _app.GetTestClient();
+        anonymous.DefaultRequestHeaders.Authorization = null;
+
+        var res = await anonymous.GetAsync("/api/budget/accounts/reconciliation");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+    }
+
+    [Fact]
     public void Schema_migrations_are_idempotent()
     {
         var path = Path.Combine(Path.GetTempPath(), $"homebot_mig_test_{Guid.NewGuid():N}.db");

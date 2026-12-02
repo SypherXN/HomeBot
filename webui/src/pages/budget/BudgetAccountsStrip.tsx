@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { putBudgetAccountOrder, type BudgetAccount } from "../../api";
-import { MONEY_TEXT, formatMoney } from "../../lib/budgetMoney";
+import { MONEY_TEXT, formatMoney, sumMoney } from "../../lib/budgetMoney";
 import AccountReorderList from "./AccountReorderList";
 
 type Props = {
@@ -24,12 +24,10 @@ export default function BudgetAccountsStrip({ accounts, onManage, token, actor, 
 
   if (active.length === 0) return null;
 
-  const cash = ordered
-    .filter((a) => a.accountType !== "credit")
-    .reduce((sum, a) => sum + a.currentBalance, 0);
-  const debt = ordered
-    .filter((a) => a.accountType === "credit")
-    .reduce((sum, a) => sum + Math.abs(Math.min(0, a.currentBalance)), 0);
+  const cash = sumMoney(ordered.filter((a) => a.accountType !== "credit").map((a) => a.currentBalance));
+  const debt = sumMoney(
+    ordered.filter((a) => a.accountType === "credit").map((a) => Math.abs(Math.min(0, a.currentBalance)))
+  );
 
   const canReorder = Boolean(token && actor && ordered.length > 1);
 

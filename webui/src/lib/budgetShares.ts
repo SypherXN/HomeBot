@@ -4,6 +4,7 @@ import type {
   BudgetTransactionListItem,
   BudgetTransactionShareSummary,
 } from "../api";
+import { roundMoney, sumMoney } from "./budgetMoney";
 
 export const SHARE_EPS = 0.005;
 
@@ -59,11 +60,11 @@ export function draftsFromShareSummary(summary?: BudgetTransactionShareSummary |
 }
 
 export function chargedTotal(drafts: ShareChargeDraft[]): number {
-  return drafts.reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
+  return sumMoney(drafts.map((d) => Number(d.amount) || 0));
 }
 
 export function yourShare(total: number, charged: number): number {
-  return total - charged;
+  return roundMoney(total - charged);
 }
 
 export function toShareChargeInputs(drafts: ShareChargeDraft[]): BudgetShareChargeInput[] {
@@ -124,18 +125,13 @@ export const AWAITING_REPAYMENT_CATEGORY_KEY = "-1";
 
 export function shareCollectedAmount(summary?: BudgetTransactionShareSummary | null): number {
   const charges = summary?.charges ?? [];
-  let n = 0;
-  for (const c of charges) {
-    n += c.paidAmount;
-    if (c.status === "reimbursed") n += c.remaining;
-  }
-  return n;
+  return sumMoney(charges.map((c) => c.paidAmount + (c.status === "reimbursed" ? c.remaining : 0)));
 }
 
 /** Expense total still counting as spend (your share + still waiting). Collected repayments are excluded. */
 export function netExpenseAmount(row: { type: string; amount: number; shareSummary?: BudgetTransactionShareSummary | null }): number {
   if (row.type !== "expense") return row.amount;
-  return Math.max(0, row.amount - shareCollectedAmount(row.shareSummary));
+  return Math.max(0, roundMoney(row.amount - shareCollectedAmount(row.shareSummary)));
 }
 
 export function toSharePaymentInputs(drafts: SharePaymentDraft[]): BudgetSharePaymentInput[] {
@@ -155,7 +151,7 @@ export function relatedShareLinks(row: BudgetTransactionListItem): {
 }
 
 export function sharePaymentError(incomeAmount: number, drafts: SharePaymentDraft[]): string | null {
-  const applied = drafts.reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
+  const applied = sumMoney(drafts.map((d) => Number(d.amount) || 0));
   if (applied <= SHARE_EPS) return "Apply this payment to at least one open charge.";
   if (applied > incomeAmount + SHARE_EPS) return "Reimbursement allocations cannot exceed the amount received.";
   return null;

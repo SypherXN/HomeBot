@@ -484,8 +484,9 @@ public partial class BudgetService
         out bool created)
     {
         created = false;
+        type = NormalizeTransactionType(type);
         var amount = EvaluateAmount(amountInput);
-        if (amount <= 0 && type != "transfer")
+        if (amount <= 0)
             throw new ArgumentException("Amount must be positive.");
 
         if (sharePayments is { Count: > 0 } && type.Equals("income", StringComparison.OrdinalIgnoreCase))
@@ -568,6 +569,9 @@ public partial class BudgetService
         List<BudgetShareChargeInput>? shareCharges,
         List<BudgetSharePaymentInput>? sharePayments)
     {
+        // Stored type and balance sign must agree for every caller (API, bot, recurring, CSV).
+        type = NormalizeTransactionType(type);
+        amount = BudgetMoney.Round(amount);
         var isExpense = type.Equals("expense", StringComparison.OrdinalIgnoreCase);
         var isIncomeLike = IsIncomeLikeType(type);
 
@@ -815,11 +819,18 @@ public partial class BudgetService
 
         double? amount = null;
         if (!string.IsNullOrWhiteSpace(amountInput))
-            amount = EvaluateAmount(amountInput);
+        {
+            // A typo must not silently turn into a $0.00 row (and a zeroed balance effect).
+            if (!TryEvaluateAmount(amountInput, out var parsed))
+                throw new ArgumentException("Amount is not a valid number.");
+            if (parsed <= 0 && !existing.Type.Equals("opening_balance", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Amount must be positive.");
+            amount = parsed;
+        }
 
         var newAmount = amount ?? existing.Amount;
         var isTransfer = string.Equals(existing.Type, "transfer", StringComparison.OrdinalIgnoreCase);
-        var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
+        var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
         var existingReceived = BudgetAccountBalance.TransferReceivedAmount(existing);
         var newReceived = existingReceived;
         if (isTransfer)
@@ -1011,7 +1022,7 @@ public partial class BudgetService
                 return false;
 
             json = JsonSerializer.Serialize(row);
-            var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn);
+            var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
             BudgetAccountBalance.RevertTransaction(conn, tx, row, defaultAccountId);
             DeleteShareRowsForTransaction(conn, tx, id);
 
@@ -1236,23 +1247,10 @@ public partial class BudgetService
     private static void ApplyAccountDelta(SqliteConnection conn, SqliteTransaction tx, int accountId, string type,
         double amount, int? transferOther)
     {
-        var delta = type switch
-        {
-            "income" => amount,
-            "reimbursement" => amount,
-            "opening_balance" => amount,
-            "expense" => -amount,
-            "transfer_out" => -amount,
-            "transfer_in" => amount,
-            _ => 0d
-        };
-        if (delta == 0) return;
-        var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "UPDATE BudgetAccounts SET CurrentBalance = CurrentBalance + $d WHERE Id=$id";
-        cmd.Parameters.AddWithValue("$d", delta);
-        cmd.Parameters.AddWithValue("$id", accountId);
-        cmd.ExecuteNonQuery();
+        // One implementation for every balance write (see BudgetAccountBalance): case-insensitive
+        // type match, cent-rounded delta, and a hard failure when the account does not exist.
+        _ = transferOther;
+        BudgetAccountBalance.ApplyTyped(conn, tx, accountId, type, amount);
     }
 }
 
