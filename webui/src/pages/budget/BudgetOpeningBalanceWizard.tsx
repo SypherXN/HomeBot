@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { postBudgetOpeningBalance, type BudgetAccount } from "../../api";
+import { isInvestmentAccount } from "../../lib/budgetAccounts";
 import { formatMoney } from "../../lib/budgetMoney";
 
 type Props = {
@@ -97,8 +98,9 @@ export default function BudgetOpeningBalanceWizard({ token, actor, accounts, onS
         )}
       </summary>
       <p className="mt-2 text-xs text-slate-500">
-        Checking and savings use cash on hand. Credit cards use the amount you currently owe (stored as a negative
-        balance). Starting amounts do not count as income.
+        Checking, savings and cash use the money currently on hand. Credit cards use the amount you currently owe
+        (stored as a negative balance). Investment accounts use their starting value, which counts as money
+        contributed, not a gain. Starting amounts do not count as income.
       </p>
       <label className="mt-3 block text-xs text-slate-400">
         As of
@@ -113,6 +115,7 @@ export default function BudgetOpeningBalanceWizard({ token, actor, accounts, onS
         {active.map((a) => {
           const key = String(a.id);
           const credit = isCredit(a);
+          const investment = isInvestmentAccount(a);
           const hasExisting = a.openingBalanceTransactionId != null;
           const value = amounts[key] ?? "";
           const owed = hasExisting && credit ? Math.abs(a.openingBalanceAmount ?? 0) : null;
@@ -121,11 +124,14 @@ export default function BudgetOpeningBalanceWizard({ token, actor, accounts, onS
               <span className="min-w-[7rem] flex-1 text-sm text-slate-200">
                 {a.name}
                 {credit && <span className="ml-1 text-xs text-slate-500">· credit</span>}
+                {investment && <span className="ml-1 text-xs text-slate-500">· investment</span>}
                 {hasExisting ? (
                   <span className="ml-1 text-xs text-slate-500">
                     {credit
                       ? `(owe $${formatMoney(owed ?? 0)})`
-                      : `(open $${formatMoney(a.openingBalanceAmount ?? 0)})`}
+                      : investment
+                        ? `(value $${formatMoney(a.openingBalanceAmount ?? 0)})`
+                        : `(open $${formatMoney(a.openingBalanceAmount ?? 0)})`}
                   </span>
                 ) : (
                   <span className="ml-1 text-xs text-amber-400/90">needs opening</span>
@@ -134,7 +140,7 @@ export default function BudgetOpeningBalanceWizard({ token, actor, accounts, onS
               <input
                 value={value}
                 onChange={(e) => setAmounts((prev) => ({ ...prev, [key]: e.target.value }))}
-                placeholder={credit ? "Amount owed" : "Amount"}
+                placeholder={credit ? "Amount owed" : investment ? "Starting value" : "Amount"}
                 inputMode="decimal"
                 className="w-28 hb-input px-2 py-1.5 text-sm text-slate-100"
               />

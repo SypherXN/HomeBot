@@ -290,6 +290,8 @@ public partial class BudgetService
             throw new ArgumentException("Amount must be a positive number.");
         using var conn = _db.GetConnection();
         conn.Open();
+        if (accountId is > 0)
+            EnsureNotInvestmentTarget(conn, null, accountId.Value, type);
         var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             INSERT INTO BudgetRecurring
@@ -393,6 +395,14 @@ public partial class BudgetService
         if (invalidReason == null && amount <= 0)
             invalidReason = $"amount '{amountInput}' is not a positive number";
 
+        var accId = IsIncomeLikeType(ruleType)
+            ? rule.AccountId ?? FindDefaultDepositAccountId(conn) ?? GetDefaultAccountId(conn)
+            : rule.AccountId ?? GetDefaultAccountId(conn);
+        // A rule pointed at an investment account (e.g. the account was retyped after the rule was
+        // made) can never post; turn it off instead of failing on every tick.
+        if (invalidReason == null && IsInvestmentAccount(conn, tx, accId))
+            invalidReason = "its account is an investment account";
+
         if (invalidReason != null)
         {
             // A rule that can never post would fail on every tick and never advance. Turn it off
@@ -413,9 +423,6 @@ public partial class BudgetService
             return false;
         }
 
-        var accId = IsIncomeLikeType(ruleType)
-            ? rule.AccountId ?? FindDefaultDepositAccountId(conn) ?? GetDefaultAccountId(conn)
-            : rule.AccountId ?? GetDefaultAccountId(conn);
         var categoryId = rule.CategoryId ?? ResolveCategoryFromRules(rule.Merchant, rule.Note);
 
         var transactionId = InsertTransactionRows(
@@ -649,6 +656,8 @@ public partial class BudgetService
     {
         using var conn = _db.GetConnection();
         conn.Open();
+        if (applyAccountId && accountId is > 0)
+            EnsureNotInvestmentTarget(conn, null, accountId.Value, "expense");
         var sets = new List<string>();
         var cmd = conn.CreateCommand();
         if (!string.IsNullOrWhiteSpace(amountInput))

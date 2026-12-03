@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { createPortal } from "react-dom";
 import type { BudgetAccount } from "../../api";
 import { filterAccounts } from "../../lib/accountSearch";
+import { accountTypeLabel } from "../../lib/budgetAccounts";
 import { formatMoney } from "../../lib/budgetMoney";
 import { measureComboboxMenu, type ComboboxMenuPos } from "../../lib/comboboxPosition";
 
@@ -191,7 +192,7 @@ export default function AccountSelect({
                 </span>
                 {acc && (
                   <span className="shrink-0 text-[11px] text-slate-500">
-                    {acc.accountType}
+                    {accountTypeLabel(acc.accountType)}
                     {showBalance
                       ? ` · ${acc.currentBalance < 0 ? "−" : ""}$${formatMoney(Math.abs(acc.currentBalance))}`
                       : ""}

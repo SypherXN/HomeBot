@@ -266,6 +266,14 @@ public sealed class BudgetOpeningBalanceRequest
     public string? TransactionDate { get; set; }
 }
 
+public sealed class BudgetInvestmentValueRequest
+{
+    /// <summary>The account's total value as of <see cref="AsOfDate"/> (an amount or simple expression, zero or more).</summary>
+    public string AmountInput { get; set; } = "";
+    /// <summary>yyyy-MM-dd; defaults to today (UTC).</summary>
+    public string? AsOfDate { get; set; }
+}
+
 public sealed class BudgetEnvelopeRollRequest
 {
     public string FromMonth { get; set; } = "";

@@ -6,6 +6,7 @@ import { memberPickerLabel } from "../../lib/memberDisplay";
 import { isIncomeLikeType, roundMoney, sumMoney } from "../../lib/budgetMoney";
 import { DATE_FIELD_WRAP_CLASS, FORM_INPUT_CLASS } from "../../lib/formField";
 import { transferReceivedAmount } from "../../lib/budgetTransfer";
+import { spendableAccounts, withCurrentAccount } from "../../lib/budgetAccounts";
 import AccountSelect from "./AccountSelect";
 import CategorySelect from "./CategorySelect";
 import MerchantSuggestInput from "./MerchantSuggestInput";
@@ -114,6 +115,8 @@ export default function BudgetTransactionEditModal({
   if (!open || !row) return null;
 
   const activeAccounts = accounts.filter((a) => a.isActive !== false);
+  const spendAccounts = spendableAccounts(activeAccounts);
+  const accountOptions = withCurrentAccount(spendAccounts, accountId, activeAccounts);
   const incomeLike = isIncomeLikeType(row.type);
 
   async function handleSave(e: React.FormEvent) {
@@ -272,9 +275,9 @@ export default function BudgetTransactionEditModal({
               </label>
             </div>
           )}
-          {row.type !== "transfer" && activeAccounts.length > 0 && (
+          {row.type !== "transfer" && accountOptions.length > 0 && (
             <AccountSelect
-              accounts={activeAccounts}
+              accounts={accountOptions}
               value={accountId}
               onChange={setAccountId}
               placeholder="Account (default)"

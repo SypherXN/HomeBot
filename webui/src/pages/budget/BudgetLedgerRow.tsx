@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ElementType, type ReactNode } from "react";
 import SwipeableRow from "../../components/SwipeableRow";
 import type { BudgetTransactionListItem } from "../../api";
 import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster";
@@ -33,7 +33,7 @@ function TypeTile({ type }: { type: string }) {
       ? "bg-emerald-950/70 text-emerald-300"
       : t === "transfer"
         ? "bg-cyan-950/70 text-cyan-300"
-        : t === "opening_balance"
+        : t === "opening_balance" || t === "valuation"
           ? "bg-slate-800/80 text-slate-300"
           : "bg-amber-950/60 text-amber-300";
   return (
@@ -54,6 +54,10 @@ function TypeTile({ type }: { type: string }) {
           <path d="M2 6.5 8 3l6 3.5V13H2V6.5Z" strokeLinejoin="round" />
           <path d="M8 8v5" strokeLinecap="round" />
         </svg>
+      ) : t === "valuation" ? (
+        <svg viewBox="0 0 16 16" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <path d="M2 12.5 5.5 8l3 2.5L14 3.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
       ) : (
         <svg viewBox="0 0 16 16" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8">
           <path d="M8 3v10M4 9l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
@@ -67,6 +71,7 @@ function amountTone(type: string, amount: number): string {
   const t = type.toLowerCase();
   if (isIncomeLikeType(t)) return "text-emerald-300";
   if (t === "transfer") return "text-cyan-300";
+  if (t === "valuation") return "text-slate-200";
   if (t === "opening_balance") return amount < 0 ? "text-rose-300" : "text-slate-200";
   return "text-amber-300";
 }
@@ -75,6 +80,7 @@ function amountPrefix(type: string, amount: number): string {
   const t = type.toLowerCase();
   if (isIncomeLikeType(t)) return "+";
   if (t === "transfer") return "";
+  if (t === "valuation") return amount < 0 ? "−" : "+";
   if (amount < 0) return "−";
   if (t === "expense") return "−";
   return "";
@@ -118,6 +124,8 @@ export default function BudgetLedgerRow({
   const title = row.merchant?.trim() || (row.categoryName ? titleCase(row.categoryName) : typeLabel);
   const showCategoryChip = Boolean(row.categoryName && row.merchant?.trim());
   const canActor = Boolean(actor);
+  const isValuation = row.type === "valuation";
+  const RowTitle: ElementType = isValuation ? "div" : "button";
   const abs = Math.abs(row.amount);
   const prefix = amountPrefix(row.type, row.amount);
   const received = row.type === "transfer" ? transferReceivedAmount(row) : row.amount;
@@ -211,9 +219,9 @@ export default function BudgetLedgerRow({
   }
 
   return (
-    <SwipeableRow enabled={canActor} onEdit={onEdit} onDelete={onDelete}>
+    <SwipeableRow enabled={canActor} onEdit={isValuation ? undefined : onEdit} onDelete={onDelete}>
       <div className="budget-ledger-row group flex items-center gap-3 px-3 py-2.5 transition-colors hover:bg-slate-500/[0.08] sm:px-4 dark:hover:bg-white/[0.04]">
-        {canActor && onToggleSelect && (
+        {canActor && onToggleSelect && !isValuation && (
           <input
             type="checkbox"
             checked={selected}
@@ -225,7 +233,11 @@ export default function BudgetLedgerRow({
         )}
         <TypeTile type={row.type} />
         <div className="min-w-0 flex-1">
-          <button type="button" onClick={onEdit} className="w-full text-left">
+          <RowTitle
+            type={isValuation ? undefined : "button"}
+            onClick={isValuation ? undefined : onEdit}
+            className="w-full text-left"
+          >
             <p className="truncate text-sm font-medium text-slate-100">{title}</p>
             {meta.length > 0 && (
               <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500">
@@ -237,7 +249,9 @@ export default function BudgetLedgerRow({
                 ))}
               </p>
             )}
-            {row.note && <p className="mt-0.5 truncate text-[11px] text-slate-600">{row.note}</p>}
+            {row.note && row.note !== title && (
+              <p className="mt-0.5 truncate text-[11px] text-slate-600">{row.note}</p>
+            )}
             {row.tags.length > 0 && (
               <div className="mt-1 flex flex-wrap gap-1">
                 {row.tags.map((t) => (
@@ -308,7 +322,7 @@ export default function BudgetLedgerRow({
                 })}
               </p>
             )}
-          </button>
+          </RowTitle>
           {row.receiptUrl && (
             <a
               href={row.receiptUrl}
@@ -339,6 +353,7 @@ export default function BudgetLedgerRow({
                 onClick={onEdit}
                 aria-label="Edit transaction"
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-blue-300"
+                hidden={isValuation}
               >
                 <PencilIcon />
               </button>

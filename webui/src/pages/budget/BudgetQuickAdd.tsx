@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSubmitLock } from "../../lib/useSubmitLock";
 import { defaultTransactionDateForMonth } from "../../lib/budgetTransactionDate";
+import { spendableAccounts } from "../../lib/budgetAccounts";
 import AccountSelect from "./AccountSelect";
 import CategorySelect from "./CategorySelect";
 import MerchantSuggestInput from "./MerchantSuggestInput";
@@ -144,6 +145,7 @@ export default function BudgetQuickAdd({
 
   const showSuggestion = suggestion && String(suggestion.categoryId) !== categoryId;
   const activeAccounts = accounts.filter((a) => a.isActive !== false);
+  const spendAccounts = spendableAccounts(activeAccounts);
 
   return (
     <form onSubmit={(e) => void submit(e)} className="space-y-2">
@@ -259,10 +261,10 @@ export default function BudgetQuickAdd({
             onPickUserId={setSpender}
             className="min-w-0"
           />
-          {activeAccounts.length > 0 && (
+          {spendAccounts.length > 0 && (
             <AccountSelect
               className="min-w-0"
-              accounts={activeAccounts}
+              accounts={spendAccounts}
               value={accountId}
               onChange={setAccountId}
               placeholder="Account (default)"

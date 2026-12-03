@@ -146,6 +146,40 @@ public sealed class BudgetMonthSummaryModel
     public double TotalIncome { get; set; }
     public double TotalExpenses { get; set; }
     public double Net { get; set; }
+    /// <summary>
+    /// Household-wide net money moved into investment accounts this month (transfers in minus transfers
+    /// out). Informational only: it is never part of <see cref="TotalExpenses"/>, <see cref="TotalIncome"/> or <see cref="Net"/>.
+    /// Ignores the user/category filters.
+    /// </summary>
+    public double InvestedThisMonth { get; set; }
+    /// <summary>Current value of all active investment accounts (0 when there are none).</summary>
+    public double InvestmentBalance { get; set; }
+}
+
+/// <summary>One month-end point of the investment trend (all active investment accounts combined).</summary>
+public sealed class BudgetInvestmentTrendPointModel
+{
+    public string Month { get; set; } = "";
+    /// <summary>Combined value at the end of the month (sum of every effect dated up to and including the month).</summary>
+    public double Value { get; set; }
+    /// <summary>Money moved in during the month (transfers into investment accounts, opening balances).</summary>
+    public double Contributed { get; set; }
+    /// <summary>Money moved out during the month (transfers out of investment accounts).</summary>
+    public double Withdrawn { get; set; }
+    /// <summary>Change in value not explained by money moved: (value change) - (Contributed - Withdrawn).</summary>
+    public double Gain { get; set; }
+}
+
+/// <summary>Result of recording an investment value update.</summary>
+public sealed class BudgetInvestmentValueResult
+{
+    public int Id { get; set; }
+    public int AccountId { get; set; }
+    /// <summary>Signed change in value that was recorded (new total minus the previous balance).</summary>
+    public double Delta { get; set; }
+    /// <summary>The account balance after the update (equals the total that was entered).</summary>
+    public double Balance { get; set; }
+    public string AsOfDate { get; set; } = "";
 }
 
 public sealed class BudgetEnvelopeModel

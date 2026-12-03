@@ -9,6 +9,7 @@ import {
   type BudgetAccount,
 } from "../../api";
 import { defaultTransactionDateForMonth } from "../../lib/budgetTransactionDate";
+import { accountTypeLabel } from "../../lib/budgetAccounts";
 import AccountReorderList from "./AccountReorderList";
 import AccountSelect from "./AccountSelect";
 import TransferAmountFields from "./TransferAmountFields";
@@ -239,9 +240,11 @@ export default function BudgetAccountsPanel({
         </label>
       </div>
       <p className="mb-3 text-xs text-slate-500">
-        Track balances across checking, savings, cash, or credit. Transfers move money between accounts without
-        affecting category totals. Gift cards that cost less than they load (Costco $80 → DoorDash $100) use two
-        amounts — the extra is a bonus on the destination balance, not income.
+        Track balances across checking, savings, cash, credit, or investments. Transfers move money between accounts
+        without affecting category totals. Investment accounts are transfer-only: record their total value from the
+        account page when it changes, and the difference shows as a gain or loss — never spend. Gift cards that cost
+        less than they load (Costco $80 → DoorDash $100) use two amounts — the extra is a bonus on the destination
+        balance, not income.
       </p>
 
       {showOpeningWizard && actor && (
@@ -289,6 +292,7 @@ export default function BudgetAccountsPanel({
                       <option value="savings">Savings</option>
                       <option value="credit">Credit</option>
                       <option value="cash">Cash</option>
+                      <option value="investment">Investment</option>
                     </select>
                     <select
                       value={editCurrency}
@@ -344,7 +348,7 @@ export default function BudgetAccountsPanel({
                     )}
                     {a.name}{" "}
                     <span className="text-xs text-slate-500">
-                      ({a.accountType}
+                      ({accountTypeLabel(a.accountType)}
                       {a.currency !== "USD" ? ` · ${a.currency}` : ""})
                       {a.isActive === false ? " · archived" : ""}
                     </span>
@@ -416,6 +420,7 @@ export default function BudgetAccountsPanel({
               <option value="savings">Savings</option>
               <option value="credit">Credit</option>
               <option value="cash">Cash</option>
+              <option value="investment">Investment</option>
             </select>
             <select
               value={newCurrency}

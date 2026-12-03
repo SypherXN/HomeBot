@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { BudgetAccount } from "../../api";
 import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster";
 import { postBudgetTransaction } from "../../api";
 import BudgetTransactionForm from "./BudgetTransactionForm";
@@ -18,19 +19,40 @@ const roster: DiscordGuildRosterState = {
   data: { available: true, reason: null, guildId: "g", members: [] },
 };
 
-function renderForm() {
+function renderForm(accounts: BudgetAccount[] = []) {
   return render(
     <BudgetTransactionForm
       token="token"
       actor="u1"
       month="2026-10"
       categories={[]}
-      accounts={[]}
+      accounts={accounts}
       roster={roster}
       onSaved={async () => {}}
     />,
   );
 }
+
+const accounts: BudgetAccount[] = [
+  {
+    id: 1,
+    name: "Checking",
+    accountType: "checking",
+    currency: "USD",
+    creditLimit: null,
+    currentBalance: 500,
+    isActive: true,
+  },
+  {
+    id: 2,
+    name: "Brokerage",
+    accountType: "investment",
+    currency: "USD",
+    creditLimit: null,
+    currentBalance: 12500,
+    isActive: true,
+  },
+];
 
 afterEach(() => {
   cleanup();
@@ -71,4 +93,23 @@ it("summarizes populated fields when collapsed and submits their values", async 
       note: "Lunch",
     }), expect.any(String),
   ));
+});
+
+it("clears an investment transfer source when switching to an expense", async () => {
+  renderForm(accounts);
+  fireEvent.click(screen.getByRole("button", { name: "Transfer" }));
+  fireEvent.click(screen.getByRole("button", { name: "From" }));
+  fireEvent.click(screen.getByRole("option", { name: /Brokerage/ }));
+  expect(screen.getByText(/Brokerage/)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Expense" }));
+  expect(screen.queryByText(/Brokerage/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Account (default)" })).toBeInTheDocument();
+
+  fireEvent.change(screen.getByPlaceholderText("Amount"), { target: { value: "20" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(postBudgetTransaction).toHaveBeenCalled());
+  const body = vi.mocked(postBudgetTransaction).mock.calls[0][2];
+  expect(body.type).toBe("expense");
+  expect(body.accountId).toBeUndefined();
 });

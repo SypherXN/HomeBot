@@ -1639,6 +1639,29 @@ export type BudgetMonthSummary = {
   totalIncome: number;
   totalExpenses: number;
   net: number;
+  /** Net money moved into investment accounts this month; never part of income/spend/net. */
+  investedThisMonth?: number;
+  /** Current combined value of active investment accounts. */
+  investmentBalance?: number;
+};
+
+/** Which ledger rows a summary breakdown counts. */
+export type BudgetSummaryKind = "expense" | "income";
+
+export type BudgetInvestmentTrendPoint = {
+  month: string;
+  value: number;
+  contributed: number;
+  withdrawn: number;
+  gain: number;
+};
+
+export type BudgetInvestmentValueResult = {
+  id: number;
+  accountId: number;
+  delta: number;
+  balance: number;
+  asOfDate: string;
 };
 
 export type BudgetEnvelope = {
@@ -1751,19 +1774,55 @@ export function getBudgetSummaryMonth(
 export function getBudgetSummaryByCategory(
   token: string,
   month: string,
-  opts?: { spentByUserId?: string; scope?: string }
+  opts?: { spentByUserId?: string; scope?: string; kind?: BudgetSummaryKind }
 ) {
   const path = budgetQuery("/api/budget/summary/by-category", {
     month,
     spentByUserId: opts?.spentByUserId,
     scope: opts?.scope,
+    kind: opts?.kind,
   });
   return apiJson<BudgetSummarySlice[]>(path, { token });
 }
 
-export function getBudgetSummaryByUser(token: string, month: string, categoryId?: string) {
-  const path = budgetQuery("/api/budget/summary/by-user", { month, categoryId });
+export function getBudgetSummaryByUser(
+  token: string,
+  month: string,
+  categoryId?: string,
+  opts?: { scope?: string; kind?: BudgetSummaryKind }
+) {
+  const path = budgetQuery("/api/budget/summary/by-user", {
+    month,
+    categoryId,
+    scope: opts?.scope,
+    kind: opts?.kind,
+  });
   return apiJson<BudgetSummarySlice[]>(path, { token });
+}
+
+export function getBudgetInvestmentTrend(token: string, months = 12) {
+  const path = budgetQuery("/api/budget/investments/trend", { months: String(months) });
+  return apiJson<BudgetInvestmentTrendPoint[]>(path, { token });
+}
+
+/** Records an investment account's new total value (as a signed valuation, never spend or income). */
+export function postBudgetAccountValue(
+  token: string,
+  actorUserId: string,
+  id: number,
+  body: { amountInput: string; asOfDate?: string },
+  submitKey?: string
+) {
+  const path = mergeQuery(`/api/budget/accounts/${id}/value`, { actorUserId });
+  const flightKey = `acct-value:${actorUserId}:${id}:${submitKey?.trim() || JSON.stringify(body)}`;
+  return shareBudgetWrite(flightKey, () =>
+    apiJson<BudgetInvestmentValueResult>(path, {
+      token,
+      method: "POST",
+      headers: idempotencyHeaders(submitKey),
+      body,
+    })
+  );
 }
 
 export function postBudgetCategory(

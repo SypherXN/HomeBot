@@ -3,6 +3,8 @@ import { sumMoney } from "./budgetMoney";
 import { titleCase } from "./titleCase";
 
 export function humanizeBudgetTxType(type: string): string {
+  const t = (type || "").trim().toLowerCase();
+  if (t === "valuation") return "Value update";
   return titleCase((type || "").replace(/_/g, " ").trim()) || "Transaction";
 }
 

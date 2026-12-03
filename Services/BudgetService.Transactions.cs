@@ -574,6 +574,8 @@ public partial class BudgetService
         amount = BudgetMoney.Round(amount);
         var isExpense = type.Equals("expense", StringComparison.OrdinalIgnoreCase);
         var isIncomeLike = IsIncomeLikeType(type);
+        // Every insert path (API, bot, CSV, recurring) ends here, so this is the one guard.
+        EnsureNotInvestmentTarget(conn, tx, accId, type);
 
         var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -817,6 +819,11 @@ public partial class BudgetService
         if (existing == null)
             return false;
 
+        // A value update stores a signed change in value, which the positive-amount edit rules cannot
+        // express. Re-enter the total instead (and delete this row if it was a mistake).
+        if (existing.Type.Trim().Equals(BudgetAccountBalance.ValuationType, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Value updates can't be edited. Delete it or enter a new total.");
+
         double? amount = null;
         if (!string.IsNullOrWhiteSpace(amountInput))
         {
@@ -853,6 +860,10 @@ public partial class BudgetService
             if (newFrom is null || newTo is null || newFrom == newTo)
                 throw new ArgumentException("Transfer requires two different accounts.");
         }
+
+        // Moving spend/income onto an investment account is rejected (rows already there stay editable).
+        if (applyAccountId && !isTransfer && newFrom is int targetAccountId)
+            EnsureNotInvestmentTarget(conn, tx, targetAccountId, existing.Type);
 
         var nextType = existing.Type;
         if (applySharePayments && IsIncomeLikeType(existing.Type))
@@ -1208,11 +1219,14 @@ public partial class BudgetService
     private static int GetDefaultAccountId(SqliteConnection conn)
     {
         var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT Id FROM BudgetAccounts WHERE IsActive=1 ORDER BY Id LIMIT 1";
+        // Never an investment account: spend/income without an account must not land on one.
+        cmd.CommandText =
+            $"SELECT Id FROM BudgetAccounts WHERE IsActive=1 AND {BudgetAccountBalance.NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
         var v = cmd.ExecuteScalar();
         if (v == null)
         {
-            cmd.CommandText = "SELECT Id FROM BudgetAccounts ORDER BY Id LIMIT 1";
+            cmd.CommandText =
+                $"SELECT Id FROM BudgetAccounts WHERE {BudgetAccountBalance.NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
             v = cmd.ExecuteScalar();
         }
 

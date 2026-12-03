@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import App from "../App";
@@ -162,6 +162,81 @@ describe("BudgetPage — section-scoped loading", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Year" }));
     await waitFor(() => expect(called(mock, "/api/budget/tax-summary")).toBe(true), { timeout: 8000 });
+  });
+});
+
+describe("BudgetPage — chart views", () => {
+  beforeEach(() => {
+    vi.stubEnv("VITE_API_BASE_URL", "http://localhost:5050");
+    localStorage.setItem(AUTH_STORAGE_TOKEN, "budget-test-token");
+    localStorage.setItem(AUTH_STORAGE_ACTOR, "300001");
+    localStorage.removeItem("homebot-budget-mode");
+    MockIntersectionObserver.instances = [];
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        matches: false,
+        media: "(pointer: coarse)",
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }))
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("switches the pie between spend and income and shows the investment trend", async () => {
+    stubFetch((url) => {
+      const u = new URL(url);
+      if (url.includes("/api/budget/summary/month")) {
+        return jsonResponse({
+          month: currentMonth(),
+          totalIncome: 1000,
+          totalExpenses: 200,
+          net: 800,
+          investedThisMonth: 0,
+          investmentBalance: 0,
+        });
+      }
+      if (url.includes("/api/budget/summary/by-category")) {
+        return jsonResponse(
+          u.searchParams.get("kind") === "income"
+            ? [{ key: "1", label: "Salary", total: 1000, percent: 100 }]
+            : [{ key: "2", label: "Groceries", total: 200, percent: 100 }]
+        );
+      }
+      if (url.includes("/api/budget/summary/by-user")) {
+        return jsonResponse(
+          u.searchParams.get("kind") === "income"
+            ? [{ key: "300001", label: "Matt", total: 1000, percent: 100 }]
+            : [{ key: "300001", label: "Matt", total: 200, percent: 100 }]
+        );
+      }
+      if (url.includes("/api/budget/investments/trend")) return jsonResponse([]);
+      return null;
+    });
+
+    renderBudget();
+    const heading = await screen.findByRole("heading", { name: "Charts" }, { timeout: 8000 });
+    const charts = within(heading.closest("section") as HTMLElement);
+    expect(await charts.findByText("Groceries")).toBeInTheDocument();
+
+    fireEvent.click(charts.getByRole("button", { name: "Income" }));
+    expect(await charts.findByText("Salary")).toBeInTheDocument();
+    expect(charts.queryByText("Groceries")).not.toBeInTheDocument();
+
+    fireEvent.click(charts.getByRole("button", { name: "Investments" }));
+    expect(await charts.findByText(/No investment accounts yet/)).toBeInTheDocument();
+    expect(charts.queryByRole("button", { name: "By Spender" })).not.toBeInTheDocument();
+
+    fireEvent.click(charts.getByRole("button", { name: "Spend" }));
+    fireEvent.click(charts.getByRole("button", { name: "By Spender" }));
+    expect(await charts.findByText("Matt")).toBeInTheDocument();
   });
 });
 

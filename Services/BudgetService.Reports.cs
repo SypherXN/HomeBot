@@ -10,20 +10,39 @@ public partial class BudgetService
         var rows = FilterExpenseIncomeRows(m, spentByUserId, categoryId, scope);
         var income = BudgetMoney.Sum(rows.Where(r => r.Type == "income"), r => r.HomeAmount);
         var expenses = BudgetMoney.Sum(rows.Where(r => r.Type == "expense"), r => r.HomeAmount);
+        var (invested, investmentBalance) = GetInvestmentMonthFlow(m);
         return new BudgetMonthSummaryModel
         {
             Month = m,
             TotalIncome = income,
             TotalExpenses = expenses,
-            Net = BudgetMoney.Round(income - expenses)
+            Net = BudgetMoney.Round(income - expenses),
+            InvestedThisMonth = invested,
+            InvestmentBalance = investmentBalance
         };
     }
 
-    public List<BudgetSummarySliceModel> GetSummaryByCategory(string? month, ulong? spentByUserId, string? scope)
+    /// <summary>
+    /// Which rows a summary slices: "expense" (default, also for null/blank) or "income".
+    /// Reimbursements and transfers are in neither, so they never show as spend or income.
+    /// </summary>
+    internal static string NormalizeSummaryKind(string? kind)
+    {
+        var k = (kind ?? "").Trim().ToLowerInvariant();
+        if (k.Length == 0 || k == "expense")
+            return "expense";
+        if (k == "income")
+            return "income";
+        throw new ArgumentException("kind must be expense or income.");
+    }
+
+    public List<BudgetSummarySliceModel> GetSummaryByCategory(
+        string? month, ulong? spentByUserId, string? scope, string? kind = null)
     {
         var m = NormalizeMonth(month);
+        var rowType = NormalizeSummaryKind(kind);
         var groups = FilterExpenseIncomeRows(m, spentByUserId, null, scope)
-            .Where(r => r.Type == "expense")
+            .Where(r => r.Type == rowType)
             .GroupBy(r => (r.CategoryId, r.CategoryLabel))
             .Select(g => new { g.Key.CategoryId, g.Key.CategoryLabel, Total = BudgetMoney.Sum(g, x => x.HomeAmount) })
             .Where(x => x.Total > 0)
@@ -41,11 +60,13 @@ public partial class BudgetService
         }).ToList();
     }
 
-    public List<BudgetSummarySliceModel> GetSummaryByUser(string? month, int? categoryId, string? scope)
+    public List<BudgetSummarySliceModel> GetSummaryByUser(
+        string? month, int? categoryId, string? scope, string? kind = null)
     {
         var m = NormalizeMonth(month);
+        var rowType = NormalizeSummaryKind(kind);
         var groups = FilterExpenseIncomeRows(m, null, categoryId, scope)
-            .Where(r => r.Type == "expense")
+            .Where(r => r.Type == rowType)
             .GroupBy(r => r.SpentByUserId)
             .Select(g => new
             {

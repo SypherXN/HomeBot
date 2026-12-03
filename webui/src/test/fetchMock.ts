@@ -160,6 +160,7 @@ export function createHomeBotFetchMock(
     if (url.includes("/api/budget/goals")) return jsonResponse([]);
     if (url.includes("/api/budget/bills")) return jsonResponse([]);
     if (url.includes("/api/budget/recurring")) return jsonResponse([]);
+    if (url.includes("/api/budget/investments/trend")) return jsonResponse([]);
     if (url.includes("/api/budget/trends")) return jsonResponse([]);
     if (url.includes("/api/budget/tags")) return jsonResponse([]);
     if (url.includes("/api/budget/audit")) return jsonResponse([]);

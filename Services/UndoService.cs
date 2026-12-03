@@ -545,11 +545,13 @@ public class UndoService
     {
         var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT Id FROM BudgetAccounts WHERE IsActive=1 ORDER BY Id LIMIT 1";
+        cmd.CommandText =
+            $"SELECT Id FROM BudgetAccounts WHERE IsActive=1 AND {BudgetAccountBalance.NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
         var v = cmd.ExecuteScalar();
         if (v == null)
         {
-            cmd.CommandText = "SELECT Id FROM BudgetAccounts ORDER BY Id LIMIT 1";
+            cmd.CommandText =
+                $"SELECT Id FROM BudgetAccounts WHERE {BudgetAccountBalance.NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
             v = cmd.ExecuteScalar();
         }
 

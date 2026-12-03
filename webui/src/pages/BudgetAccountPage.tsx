@@ -3,13 +3,25 @@ import { Link, useParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useHorizontalSwipe } from "../hooks/useHorizontalSwipe";
 import { validActorId } from "../lib/validation";
-import { formatMoney, formatMonthLong } from "../lib/budgetMoney";
+import { formatMoney, formatMonthLong, formatSignedMoney } from "../lib/budgetMoney";
+import { accountTypeLabel, isInvestmentAccount } from "../lib/budgetAccounts";
 import { budgetDayLabel, groupBudgetTransactionsByDay } from "../lib/budgetLedger";
-import { getBudgetAccounts, getBudgetTransactions, type BudgetAccount, type BudgetTransactionListItem } from "../api";
+import { titleCase } from "../lib/titleCase";
+import {
+  deleteBudgetTransaction,
+  getBudgetAccounts,
+  getBudgetCategories,
+  getBudgetTransactions,
+  type BudgetAccount,
+  type BudgetCategory,
+  type BudgetTransactionListItem,
+} from "../api";
 import BudgetTransactionEditModal from "./budget/BudgetTransactionEditModal";
 import BudgetLedgerRow from "./budget/BudgetLedgerRow";
+import BudgetInvestmentValueForm from "./budget/BudgetInvestmentValueForm";
+import ConfirmDialog from "../components/ConfirmDialog";
+import { useUndoToast } from "../hooks/useUndoToast";
 import { useGuildRoster } from "../hooks/GuildRosterContext";
-import { getBudgetCategories, type BudgetCategory } from "../api";
 
 function currentMonth(): string {
   const d = new Date();
@@ -22,6 +34,11 @@ function shiftMonth(ym: string, delta: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function getRowLabel(row: BudgetTransactionListItem): string {
+  if (row.type === "valuation") return "Value update";
+  return titleCase(row.categoryName ?? row.type);
+}
+
 /** Deep page for one account: balance header + that account's ledger. */
 export default function BudgetAccountPage() {
   const { accountId } = useParams<{ accountId: string }>();
@@ -29,6 +46,7 @@ export default function BudgetAccountPage() {
   const tok = token.trim();
   const actor = validActorId(actorUserId) ? actorUserId.trim() : "";
   const roster = useGuildRoster();
+  const undoToast = useUndoToast();
 
   const [account, setAccount] = useState<BudgetAccount | null>(null);
   const [categories, setCategories] = useState<BudgetCategory[]>([]);
@@ -37,6 +55,8 @@ export default function BudgetAccountPage() {
   const [hasNext, setHasNext] = useState(false);
   const [month, setMonth] = useState(currentMonth);
   const [editTx, setEditTx] = useState<BudgetTransactionListItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BudgetTransactionListItem | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [accounts, setAccounts] = useState<BudgetAccount[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -87,6 +107,36 @@ export default function BudgetAccountPage() {
     [categories]
   );
   const accountNameById = useMemo(() => new Map(accounts.map((a) => [a.id, a.name])), [accounts]);
+  const isInvestment = account != null && isInvestmentAccount(account);
+  const lastValuation = useMemo(() => {
+    const rows = items.filter((r) => r.type === "valuation");
+    return rows.reduce<BudgetTransactionListItem | null>((latest, row) => {
+      if (!latest) return row;
+      if (row.transactionDate !== latest.transactionDate) {
+        return row.transactionDate > latest.transactionDate ? row : latest;
+      }
+      // Two updates on one day: the later insert (higher id) is the current value.
+      return row.id > latest.id ? row : latest;
+    }, null);
+  }, [items]);
+
+  async function confirmDelete() {
+    if (!tok || !actor || !deleteTarget) return;
+    setDeleteBusy(true);
+    try {
+      await deleteBudgetTransaction(tok, actor, deleteTarget.id);
+      undoToast(
+        `Deleted ${getRowLabel(deleteTarget)} $${formatMoney(deleteTarget.amount)}`,
+        () => void load()
+      );
+      setDeleteTarget(null);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
 
   if (!tok) return <div className="hb-card p-6 text-slate-300">Sign in via Settings to use Budget.</div>;
 
@@ -102,6 +152,12 @@ export default function BudgetAccountPage() {
             {account?.name ?? "Account"}
           </p>
           <h1 className="mt-1 text-3xl font-semibold text-white">{account?.name ?? "Account"}</h1>
+          {account && (
+            <p className="mt-1 text-xs text-slate-500">
+              {accountTypeLabel(account.accountType)} account
+              {isInvestment ? " · update its total value now and then" : ""}
+            </p>
+          )}
         </div>
         {account && (
           <div className="text-right">
@@ -113,9 +169,30 @@ export default function BudgetAccountPage() {
                 {utilization.toFixed(0)}% of ${formatMoney(account.creditLimit!)} limit
               </p>
             )}
+            {isInvestment && lastValuation && (
+              <p className="text-xs text-slate-500">
+                {formatSignedMoney(lastValuation.amount)} · updated {budgetDayLabel(lastValuation.transactionDate)}
+              </p>
+            )}
           </div>
         )}
       </header>
+
+      {account && isInvestment && actor && (
+        <BudgetInvestmentValueForm
+          token={tok}
+          actor={actor}
+          account={account}
+          onSaved={async (asOfDate) => {
+            const m = asOfDate.slice(0, 7);
+            if (m && m !== month) {
+              setMonth(m);
+              return;
+            }
+            await load();
+          }}
+        />
+      )}
 
       {error && <div className="rounded-lg border border-red-900/50 bg-red-950/40 px-4 py-3 text-sm text-red-200">{error}</div>}
 
@@ -155,6 +232,7 @@ export default function BudgetAccountPage() {
                         row.transferToAccountId != null ? accountNameById.get(row.transferToAccountId) : null
                       }
                       onEdit={() => setEditTx(row)}
+                      onDelete={() => setDeleteTarget(row)}
                     />
                   </li>
                 ))}
@@ -179,6 +257,24 @@ export default function BudgetAccountPage() {
         roster={roster}
         onClose={() => setEditTx(null)}
         onSaved={load}
+      />
+
+      <ConfirmDialog
+        open={deleteTarget != null}
+        title="Delete this transaction?"
+        danger
+        busy={deleteBusy}
+        confirmLabel="Delete"
+        body={
+          deleteTarget ? (
+            <p>
+              {getRowLabel(deleteTarget)} — ${formatMoney(deleteTarget.amount)}
+              {deleteTarget.merchant ? ` at ${deleteTarget.merchant}` : ""}. You can undo right after.
+            </p>
+          ) : null
+        }
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteTarget(null)}
       />
     </div>
   );

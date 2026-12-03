@@ -3,6 +3,20 @@ using Microsoft.Data.Sqlite;
 /// <summary>Applies or reverts budget account balance changes for income, expense, and transfer rows.</summary>
 public static class BudgetAccountBalance
 {
+    /// <summary>Stored type of an investment value update (a signed change in an investment account's value).</summary>
+    public const string ValuationType = "valuation";
+
+    /// <summary>Account type that is tracked as an investment (value updates, not day-to-day spending).</summary>
+    public const string InvestmentAccountType = "investment";
+
+    /// <summary>
+    /// SQL predicate for "not an investment account". Default-account resolution uses it, so a row
+    /// with no account never falls onto an investment account (those take transfers and value
+    /// updates only).
+    /// </summary>
+    internal const string NotInvestmentAccountSql =
+        "lower(trim(AccountType)) <> '" + InvestmentAccountType + "'";
+
     public static int ResolveDefaultAccountId(SqliteConnection conn) => ResolveDefaultAccountId(conn, null);
 
     public static int ResolveDefaultAccountId(SqliteConnection conn, SqliteTransaction? tx)
@@ -10,11 +24,11 @@ public static class BudgetAccountBalance
         var cmd = conn.CreateCommand();
         if (tx != null)
             cmd.Transaction = tx;
-        cmd.CommandText = "SELECT Id FROM BudgetAccounts WHERE IsActive=1 ORDER BY Id LIMIT 1";
+        cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE IsActive=1 AND {NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
         var v = cmd.ExecuteScalar();
         if (v == null)
         {
-            cmd.CommandText = "SELECT Id FROM BudgetAccounts ORDER BY Id LIMIT 1";
+            cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE {NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
             v = cmd.ExecuteScalar();
         }
 
@@ -49,7 +63,11 @@ public static class BudgetAccountBalance
             yield return new BalanceEffect(row.AccountId ?? defaultAccountId, delta);
     }
 
-    /// <summary>Signed, cent-rounded effect of one non-transfer row type (case-insensitive); 0 for unknown types.</summary>
+    /// <summary>
+    /// Signed, cent-rounded effect of one non-transfer row type (case-insensitive); 0 for unknown types.
+    /// <c>valuation</c> rows (investment value updates) store their signed change in value, so they
+    /// add their stored amount as-is (negative for a loss), exactly like an opening balance.
+    /// </summary>
     internal static double SignedAmount(string? type, double amount)
     {
         var t = (type ?? "").Trim();
@@ -57,7 +75,8 @@ public static class BudgetAccountBalance
             return -BudgetMoney.Round(amount);
         if (t.Equals("income", StringComparison.OrdinalIgnoreCase) ||
             t.Equals("reimbursement", StringComparison.OrdinalIgnoreCase) ||
-            t.Equals("opening_balance", StringComparison.OrdinalIgnoreCase))
+            t.Equals("opening_balance", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals(ValuationType, StringComparison.OrdinalIgnoreCase))
             return BudgetMoney.Round(amount);
         return 0d;
     }

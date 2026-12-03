@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { putBudgetAccountOrder, type BudgetAccount } from "../../api";
-import { MONEY_TEXT, formatMoney, sumMoney } from "../../lib/budgetMoney";
+import { accountTotals, isInvestmentAccount } from "../../lib/budgetAccounts";
+import { MONEY_TEXT, formatMoney } from "../../lib/budgetMoney";
 import AccountReorderList from "./AccountReorderList";
 
 type Props = {
@@ -11,6 +12,10 @@ type Props = {
   actor?: string;
   onReordered?: () => Promise<void>;
 };
+
+function money(n: number): string {
+  return `${n < 0 ? "−" : ""}$${formatMoney(Math.abs(n))}`;
+}
 
 /** Account balances at a glance; credit cards show utilization against their limit. */
 export default function BudgetAccountsStrip({ accounts, onManage, token, actor, onReordered }: Props) {
@@ -24,10 +29,8 @@ export default function BudgetAccountsStrip({ accounts, onManage, token, actor, 
 
   if (active.length === 0) return null;
 
-  const cash = sumMoney(ordered.filter((a) => a.accountType !== "credit").map((a) => a.currentBalance));
-  const debt = sumMoney(
-    ordered.filter((a) => a.accountType === "credit").map((a) => Math.abs(Math.min(0, a.currentBalance)))
-  );
+  const totals = accountTotals(ordered);
+  const hasInvestments = ordered.some(isInvestmentAccount);
 
   const canReorder = Boolean(token && actor && ordered.length > 1);
 
@@ -51,8 +54,12 @@ export default function BudgetAccountsStrip({ accounts, onManage, token, actor, 
         <h2 className="text-lg font-medium text-white">Accounts</h2>
         <div className="flex items-center gap-3">
           <span className={`text-xs text-slate-500 ${MONEY_TEXT}`}>
-            Cash ${formatMoney(cash)}
-            {debt > 0 ? ` · credit balances $${formatMoney(debt)}` : ""}
+            Cash {money(totals.cash)}
+            {hasInvestments ? ` · Investments ${money(totals.investments)}` : ""}
+            {totals.creditDebt > 0 ? ` · Credit ${money(totals.creditDebt)}` : ""}
+            {(hasInvestments || totals.creditDebt > 0) && totals.netWorth !== totals.cash
+              ? ` · Net worth ${money(totals.netWorth)}`
+              : ""}
           </span>
           <button type="button" onClick={onManage} className="text-xs text-blue-400 hover:text-blue-300">
             Manage
@@ -70,6 +77,7 @@ export default function BudgetAccountsStrip({ accounts, onManage, token, actor, 
         onReorder={(next) => void persistOrder(next)}
         renderItem={(a, handle) => {
           const isCredit = a.accountType === "credit";
+          const investment = isInvestmentAccount(a);
           const utilization =
             isCredit && a.creditLimit && a.creditLimit > 0
               ? Math.min(100, (Math.abs(Math.min(0, a.currentBalance)) / a.creditLimit) * 100)
@@ -91,6 +99,9 @@ export default function BudgetAccountsStrip({ accounts, onManage, token, actor, 
                     {a.currentBalance < 0 ? "−" : ""}${formatMoney(Math.abs(a.currentBalance))}
                   </span>
                 </div>
+                {investment && (
+                  <p className="mt-0.5 text-[11px] text-slate-500">Investment · value updated by hand</p>
+                )}
                 {utilization != null && (
                   <div className="mt-1.5">
                     <div className="hb-progress-track h-1.5 overflow-hidden rounded-full">

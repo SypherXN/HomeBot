@@ -5,6 +5,7 @@ import type { DiscordGuildRosterState } from "../../hooks/useDiscordGuildRoster"
 import { memberPickerLabel } from "../../lib/memberDisplay";
 import { useMerchantSuggestions } from "../../hooks/useMerchantSuggestions";
 import { defaultTransactionDateForMonth } from "../../lib/budgetTransactionDate";
+import { spendableAccounts } from "../../lib/budgetAccounts";
 import { formatMoney, roundMoney, sumMoney } from "../../lib/budgetMoney";
 import { parseReceiptText } from "../../lib/receiptOcr";
 import {
@@ -15,8 +16,7 @@ import {
   type BudgetSplitInput,
 } from "../../api";
 import AccountSelect from "./AccountSelect";
-import CategorySelect from "./CategorySelect";
-import MerchantSuggestInput from "./MerchantSuggestInput";
+import CategorySelect from "./CategorySelect";import MerchantSuggestInput from "./MerchantSuggestInput";
 import TransferAmountFields from "./TransferAmountFields";
 import { BudgetExpenseShareEditor, BudgetReimbursementEditor } from "./BudgetShareEditors";
 import { DATE_FIELD_WRAP_CLASS, FORM_INPUT_CLASS } from "../../lib/formField";
@@ -83,6 +83,7 @@ export default function BudgetTransactionForm({
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const activeAccounts = accounts.filter((a) => a.isActive !== false);
+  const spendAccounts = spendableAccounts(activeAccounts);
   const moreSummary = [
     formType !== "transfer" && formReceiptUrl && "Receipt URL",
     formType !== "transfer" && formTags && "Tags",
@@ -120,6 +121,16 @@ export default function BudgetTransactionForm({
   useEffect(() => {
     setFormDate(defaultTransactionDateForMonth(month));
   }, [month]);
+
+  // The From account of a transfer may be an investment, but an expense/income account may not.
+  // Clearing the shared selection keeps a hidden investment id from being submitted.
+  useEffect(() => {
+    const all = accounts.filter((a) => a.isActive !== false);
+    const valid = formType === "transfer" ? all : spendableAccounts(all);
+    setFormAccountId((prev) =>
+      prev && !valid.some((a) => String(a.id) === prev) ? "" : prev
+    );
+  }, [formType, accounts]);
 
   function addSplitRow() {
     setSplits((s) => [...s, { categoryId: "", spentByUserId: actor, amount: "" }]);
@@ -441,9 +452,9 @@ export default function BudgetTransactionForm({
               </button>
             </div>
           )}
-          {activeAccounts.length > 0 && (
+          {spendAccounts.length > 0 && (
             <AccountSelect
-              accounts={activeAccounts}
+              accounts={spendAccounts}
               value={formAccountId}
               onChange={setFormAccountId}
               placeholder="Account (default)"

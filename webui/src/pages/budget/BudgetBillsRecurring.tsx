@@ -16,6 +16,7 @@ import {
 } from "../../api";
 import ColorSwatchPicker from "./ColorSwatchPicker";
 import AccountSelect from "./AccountSelect";
+import { spendableAccounts, withCurrentAccount } from "../../lib/budgetAccounts";
 
 function formatMoney(n: number): string {
   return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -45,6 +46,7 @@ export default function BudgetBillsRecurring({
   onSaved,
 }: Props) {
   const [showArchived, setShowArchived] = useState(false);
+  const spendAccounts = spendableAccounts(accounts.filter((a) => a.isActive !== false));
   const [billName, setBillName] = useState("");
   const [billAmount, setBillAmount] = useState("");
   const [billDueDay, setBillDueDay] = useState("1");
@@ -80,6 +82,10 @@ export default function BudgetBillsRecurring({
   const [editRecNote, setEditRecNote] = useState("");
   const [editRecMerchant, setEditRecMerchant] = useState("");
   const [editRecAccount, setEditRecAccount] = useState("");
+
+  // Editing a legacy recurring row must still show the account it already points at,
+  // even when that account is no longer valid for new spend/income.
+  const editRecAccountOptions = withCurrentAccount(spendAccounts, editRecAccount, accounts);
 
   const visibleBills = showArchived ? bills : bills.filter((b) => b.isActive);
   const visibleRecurring = showArchived ? recurring : recurring.filter((r) => r.isActive);
@@ -416,9 +422,9 @@ export default function BudgetBillsRecurring({
                           </option>
                         ))}
                       </select>
-                      {accounts.length > 0 && (
+                      {editRecAccountOptions.length > 0 && (
                         <AccountSelect
-                          accounts={accounts.filter((a) => a.isActive !== false)}
+                          accounts={editRecAccountOptions}
                           value={editRecAccount}
                           onChange={setEditRecAccount}
                           placeholder="Account (default)"
@@ -574,9 +580,9 @@ export default function BudgetBillsRecurring({
                   </option>
                 ))}
               </select>
-              {accounts.length > 0 && (
+              {spendAccounts.length > 0 && (
                 <AccountSelect
-                  accounts={accounts.filter((a) => a.isActive !== false)}
+                  accounts={spendAccounts}
                   value={recAccount}
                   onChange={setRecAccount}
                   placeholder="Account (default)"

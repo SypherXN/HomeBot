@@ -11,6 +11,7 @@ import { validActorId } from "../lib/validation";
 import { titleCase } from "../lib/titleCase";
 import { layerForAssignee } from "../lib/personLayers";
 import { formatMoney, formatMonthLong, sumMoney } from "../lib/budgetMoney";
+import { isInvestmentAccount } from "../lib/budgetAccounts";
 import { AWAITING_REPAYMENT_CATEGORY_KEY } from "../lib/budgetShares";
 import { budgetDayLabel, groupBudgetTransactionsByDay } from "../lib/budgetLedger";
 import MonthPickerField from "../components/MonthPickerField";
@@ -28,6 +29,7 @@ import {
   getBudgetEnvelopes,
   getBudgetGoals,
   getBudgetIncomePlan,
+  getBudgetInvestmentTrend,
   getBudgetNotifications,
   postBudgetNotificationDismiss,
   getBudgetSummaryByCategory,
@@ -48,6 +50,7 @@ import {
   type BudgetForecastCategory,
   type BudgetGoal,
   type BudgetIncomePlan,
+  type BudgetInvestmentTrendPoint,
   type BudgetMonthSummary,
   type BudgetNotificationItem,
   type BudgetRecurring,
@@ -90,6 +93,7 @@ import BudgetGoalsCard from "./budget/BudgetGoalsCard";
 import BudgetGoalsPanel from "./budget/BudgetGoalsPanel";
 import BudgetIncomeBanner from "./budget/BudgetIncomeBanner";
 import BudgetInsights from "./budget/BudgetInsights";
+import BudgetInvestmentChart from "./budget/BudgetInvestmentChart";
 import BudgetMonthClose from "./budget/BudgetMonthClose";
 import BudgetMonthNoteBanner from "./budget/BudgetMonthNoteBanner";
 import BudgetOpeningBalanceWizard from "./budget/BudgetOpeningBalanceWizard";
@@ -170,7 +174,8 @@ function hasActiveFilters(f: BudgetFilters, spender: string, categoryId: number 
   );
 }
 
-type ChartMode = "category" | "user";
+type ChartTab = "spend" | "income" | "investments";
+type BreakdownMode = "category" | "user";
 type ScopeView = "everyone" | "mine";
 
 export default function BudgetPage() {
@@ -195,7 +200,8 @@ export default function BudgetPage() {
 
   const [month, setMonth] = useState(currentMonth);
   const [spenderFilter, setSpenderFilter] = useState("");
-  const [chartMode, setChartMode] = useState<ChartMode>("category");
+  const [chartTab, setChartTab] = useState<ChartTab>("spend");
+  const [breakdownMode, setBreakdownMode] = useState<BreakdownMode>("category");
   const [filters, setFilters] = useState<BudgetFilters>(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<BudgetFilters>(EMPTY_FILTERS);
   const [categoryFilter, setCategoryFilter] = useState<number | null>(null);
@@ -203,8 +209,13 @@ export default function BudgetPage() {
   const [categories, setCategories] = useState<BudgetCategory[]>([]);
   const [allTags, setAllTags] = useState<string[]>([]);
   const [summary, setSummary] = useState<BudgetMonthSummary | null>(null);
+  const [chartsPending, setChartsPending] = useState(true);
+  const chartsLoadedKeyRef = useRef<string | null>(null);
   const [byCategory, setByCategory] = useState<BudgetSummarySlice[]>([]);
   const [byUser, setByUser] = useState<BudgetSummarySlice[]>([]);
+  const [incomeByCategory, setIncomeByCategory] = useState<BudgetSummarySlice[]>([]);
+  const [incomeByUser, setIncomeByUser] = useState<BudgetSummarySlice[]>([]);
+  const [investmentTrend, setInvestmentTrend] = useState<BudgetInvestmentTrendPoint[]>([]);
   const [txData, setTxData] = useState<PagedBudgetTransactions | null>(null);
   const [ledgerItems, setLedgerItems] = useState<BudgetTransactionListItem[]>([]);
   const [ledgerPage, setLedgerPage] = useState(
@@ -341,9 +352,12 @@ export default function BudgetPage() {
     if (!tok) return;
     const plan = loadPlan;
     const req = coreGuard.current.begin();
+    const chartsKey = `${month}|${spenderFilter}`;
+    // Only block the chart body while it has no data for this month/scope.
+    if (plan.charts && chartsLoadedKeyRef.current !== chartsKey) setChartsPending(true);
     try {
       const spenderQ = spenderFilter || undefined;
-      const [cats, accts, shares, tags, sm, catSlices, userSlices, envs, g, ip, fc, notes, au, tax, rates, billRows, recurringRows, skips] =
+      const [cats, accts, shares, tags, sm, catSlices, userSlices, incomeCatSlices, incomeUserSlices, investTrend, envs, g, ip, fc, notes, au, tax, rates, billRows, recurringRows, skips] =
         await Promise.all([
           getBudgetCategories(tok),
           getBudgetAccounts(tok).catch(() => [] as BudgetAccount[]),
@@ -352,6 +366,11 @@ export default function BudgetPage() {
           plan.summary ? getBudgetSummaryMonth(tok, month, { spentByUserId: spenderQ }) : null,
           plan.charts ? getBudgetSummaryByCategory(tok, month, { spentByUserId: spenderQ }) : null,
           plan.charts ? getBudgetSummaryByUser(tok, month) : null,
+          plan.charts
+            ? getBudgetSummaryByCategory(tok, month, { spentByUserId: spenderQ, kind: "income" })
+            : null,
+          plan.charts ? getBudgetSummaryByUser(tok, month, undefined, { kind: "income" }) : null,
+          plan.charts ? getBudgetInvestmentTrend(tok, 12).catch(() => [] as BudgetInvestmentTrendPoint[]) : null,
           plan.envelopes ? getBudgetEnvelopes(tok, month) : null,
           plan.goals ? getBudgetGoals(tok) : null,
           plan.incomePlan ? getBudgetIncomePlan(tok, month).catch(() => null) : null,
@@ -373,6 +392,11 @@ export default function BudgetPage() {
       if (plan.charts) {
         setByCategory(catSlices ?? []);
         setByUser(userSlices ?? []);
+        setIncomeByCategory(incomeCatSlices ?? []);
+        setIncomeByUser(incomeUserSlices ?? []);
+        setInvestmentTrend(investTrend ?? []);
+        chartsLoadedKeyRef.current = chartsKey;
+        setChartsPending(false);
       }
       if (plan.envelopes) setEnvelopes(envs ?? []);
       if (plan.goals) setGoals(g ?? []);
@@ -387,6 +411,7 @@ export default function BudgetPage() {
       if (plan.billSkips) setSkippedBillIds(skips?.billIds ?? []);
     } catch (e) {
       if (!coreGuard.current.isCurrent(req)) return;
+      if (plan.charts) setChartsPending(false);
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [tok, month, spenderFilter, loadPlan]);
@@ -515,25 +540,44 @@ export default function BudgetPage() {
     };
   }, [tab, ledgerReady, ledgerHasNext, ledgerPage, loadTx]);
 
-  const chartSlices = chartMode === "category" ? byCategory : byUser;
+  const hasInvestmentAccounts = useMemo(
+    () => accounts.some((a) => a.isActive !== false && isInvestmentAccount(a)),
+    [accounts]
+  );
+  const activeKind = chartTab === "income" ? "income" : "expense";
+  const chartSlices =
+    chartTab === "investments"
+      ? []
+      : breakdownMode === "category"
+        ? activeKind === "income"
+          ? incomeByCategory
+          : byCategory
+        : activeKind === "income"
+          ? incomeByUser
+          : byUser;
   const chartData = chartSlices.map((slice) => ({
     key: slice.key,
     label:
-      chartMode === "category"
+      breakdownMode === "category"
         ? titleCase(slice.label)
         : memberUsername(roster.data, slice.key, slice.label),
     total: slice.total,
   }));
+  const hasInvestmentData = investmentTrend.some(
+    (p) => p.value !== 0 || p.contributed !== 0 || p.withdrawn !== 0 || p.gain !== 0
+  );
+  const canShareChart =
+    chartTab === "investments" ? hasInvestmentData : chartData.length > 0;
 
   useEffect(() => {
     setSelectedChartIndex(null);
-  }, [chartMode, month, byCategory, byUser]);
+  }, [chartTab, breakdownMode, month, byCategory, byUser, incomeByCategory, incomeByUser]);
 
   function sliceColor(slice: BudgetSummarySlice, index: number): string {
-    if (chartMode === "category" && slice.key === AWAITING_REPAYMENT_CATEGORY_KEY) {
+    if (breakdownMode === "category" && activeKind === "expense" && slice.key === AWAITING_REPAYMENT_CATEGORY_KEY) {
       return theme === "dark" ? "#c4b5fd" : "#6d28d9";
     }
-    if (chartMode === "category") {
+    if (breakdownMode === "category") {
       const c = categoryColorByName.get(slice.label.toLowerCase());
       if (c?.trim()) return c.trim();
     } else {
@@ -698,6 +742,12 @@ export default function BudgetPage() {
       setSelected(new Set());
       setBulkCategoryId("");
       await load();
+    } catch (err) {
+      showToast({
+        message: err instanceof Error ? err.message : String(err),
+        kind: "error",
+      });
+      await load();
     } finally {
       setBulkBusy(false);
     }
@@ -713,6 +763,12 @@ export default function BudgetPage() {
       }
       showToast({ message: `Marked ${selected.size} transaction${selected.size === 1 ? "" : "s"} cleared.`, kind: "success" });
       setSelected(new Set());
+      await load();
+    } catch (err) {
+      showToast({
+        message: err instanceof Error ? err.message : String(err),
+        kind: "error",
+      });
       await load();
     } finally {
       setBulkBusy(false);
@@ -764,6 +820,11 @@ export default function BudgetPage() {
   }
 
   function setBudgetModePref(mode: BudgetMode) {
+    // Full mode renders charts; if this month/scope has not loaded yet, mark them pending
+    // before the fetch so the switch never paints empty chart copy.
+    if (mode === "full" && chartsLoadedKeyRef.current !== `${month}|${spenderFilter}`) {
+      setChartsPending(true);
+    }
     setBudgetMode(mode);
     saveBudgetMode(mode);
   }
@@ -774,9 +835,10 @@ export default function BudgetPage() {
   }
 
   function openChartSliceInLedger(index: number) {
+    if (chartTab === "investments") return;
     const slice = chartSlices[index];
     if (!slice) return;
-    if (chartMode === "category") {
+    if (breakdownMode === "category") {
       if (slice.key === AWAITING_REPAYMENT_CATEGORY_KEY) {
         setTab("splits");
         return;
@@ -963,6 +1025,8 @@ export default function BudgetPage() {
               alertCount={attentionItems.length}
               daysLeft={daysLeft}
               spentPct={spentPctOfIncome}
+              investedThisMonth={hasInvestmentAccounts ? summary?.investedThisMonth ?? 0 : null}
+              investmentBalance={hasInvestmentAccounts ? summary?.investmentBalance ?? 0 : null}
             />
             <BudgetOverviewHero month={month} summary={summary} incomePlan={incomePlan} envelopeSpent={envelopeSpent} />
             <BudgetMonthNoteBanner token={tok} actor={actor} month={month} onSaved={load} />
@@ -1037,32 +1101,78 @@ export default function BudgetPage() {
                 onManageGoals={() => goPlan("goals")}
               />
 
-              {summary && summary.totalExpenses + summary.totalIncome > 0 ? (
+              {summary && (summary.totalExpenses + summary.totalIncome > 0 || hasInvestmentAccounts) ? (
             <section className="hb-card p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-lg font-medium text-white">Charts</h2>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setChartMode("category")}
-                    className={`rounded-lg px-3 py-1 text-sm ${chartMode === "category" ? "bg-gradient-to-r from-blue-600 to-blue-700 text-white" : "bg-slate-800 text-slate-300"}`}
+                <div className="flex flex-wrap gap-2">
+                  <div
+                    role="group"
+                    aria-label="Chart data"
+                    className="flex overflow-hidden rounded-lg border border-slate-700"
                   >
-                    By Category
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setChartMode("user")}
-                    className={`rounded-lg px-3 py-1 text-sm ${chartMode === "user" ? "bg-gradient-to-r from-blue-600 to-blue-700 text-white" : "bg-slate-800 text-slate-300"}`}
-                  >
-                    By Spender
-                  </button>
-                  {chartData.length > 0 && (
+                    {(
+                      [
+                        ["spend", "Spend"],
+                        ["income", "Income"],
+                        ["investments", "Investments"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={chartTab === id}
+                        onClick={() => setChartTab(id)}
+                        className={`px-3 py-1 text-sm ${
+                          chartTab === id
+                            ? "bg-gradient-to-r from-blue-600 to-blue-700 text-white"
+                            : "bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {chartTab !== "investments" && (
+                    <div
+                      role="group"
+                      aria-label="Chart breakdown"
+                      className="flex overflow-hidden rounded-lg border border-slate-700"
+                    >
+                      {(
+                        [
+                          ["category", "By Category"],
+                          ["user", "By Spender"],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={breakdownMode === id}
+                          onClick={() => setBreakdownMode(id)}
+                          className={`px-3 py-1 text-sm ${
+                            breakdownMode === id
+                              ? "bg-gradient-to-r from-blue-600 to-blue-700 text-white"
+                              : "bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {activeKind === "income" && id === "user" ? "By Person" : label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {canShareChart && (
                     <button
                       type="button"
                       disabled={shareBusy}
                       onClick={() => {
                         setShareBusy(true);
-                        void shareSvgAsPng(chartRef.current, `budget-${month}-${chartMode}.png`)
+                        void shareSvgAsPng(
+                          chartRef.current,
+                          `budget-${month}-${chartTab}${
+                            chartTab === "investments" ? "" : `-${breakdownMode}`
+                          }.png`
+                        )
                           .then((how) => {
                             showToast({
                               message: how === "copied" ? "Chart copied to clipboard." : "Chart downloaded.",
@@ -1084,8 +1194,22 @@ export default function BudgetPage() {
                   )}
                 </div>
               </div>
-              {chartData.length === 0 ? (
-                <p className="text-sm text-slate-500">No expense data for {formatMonthLong(month)} yet.</p>
+              {chartsPending ? (
+                <p className="text-sm text-slate-500">Loading charts…</p>
+              ) : chartTab === "investments" ? (
+                hasInvestmentData ? (
+                  <BudgetInvestmentChart chartRef={chartRef} points={investmentTrend} />
+                ) : (
+                  <p className="text-sm text-slate-500">
+                    {hasInvestmentAccounts
+                      ? `No value updates in the last 12 months. Open an investment account and choose Update value.`
+                      : "No investment accounts yet. Add one under Plan → Accounts & categories."}
+                  </p>
+                )
+              ) : chartData.length === 0 ? (
+                <p className="text-sm text-slate-500">
+                  No {chartTab === "spend" ? "spending" : "income"} data for {formatMonthLong(month)} yet.
+                </p>
               ) : (
                 <BudgetPieChart
                   chartRef={chartRef}
@@ -1102,7 +1226,9 @@ export default function BudgetPage() {
             </section>
           ) : null}
 
-          {chartMode === "category" && <BudgetFairnessSnapshot byUser={byUser} onPickUser={viewUserInLedger} />}
+          {chartTab === "spend" && breakdownMode === "category" && (
+            <BudgetFairnessSnapshot byUser={byUser} onPickUser={viewUserInLedger} />
+          )}
 
           <section className="hb-card p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

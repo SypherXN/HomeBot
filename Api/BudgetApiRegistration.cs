@@ -67,14 +67,30 @@ public static class BudgetApiRegistration
         {
             var svc = root.GetRequiredService<BudgetService>();
             ulong? user = ulong.TryParse(request.Query["spentByUserId"], out var u) && u != 0 ? u : null;
-            return Results.Ok(svc.GetSummaryByCategory(request.Query["month"], user, request.Query["scope"]));
+            try
+            {
+                return Results.Ok(svc.GetSummaryByCategory(
+                    request.Query["month"], user, request.Query["scope"], request.Query["kind"]));
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResults.BadRequest(ex.Message, "invalid_kind");
+            }
         });
 
         app.MapGet("/api/budget/summary/by-user", (HttpRequest request) =>
         {
             var svc = root.GetRequiredService<BudgetService>();
             int? cat = int.TryParse(request.Query["categoryId"], out var c) ? c : null;
-            return Results.Ok(svc.GetSummaryByUser(request.Query["month"], cat, request.Query["scope"]));
+            try
+            {
+                return Results.Ok(svc.GetSummaryByUser(
+                    request.Query["month"], cat, request.Query["scope"], request.Query["kind"]));
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResults.BadRequest(ex.Message, "invalid_kind");
+            }
         });
 
         app.MapGet("/api/budget/envelopes", (HttpRequest request) =>
@@ -101,6 +117,13 @@ public static class BudgetApiRegistration
             var groupBy = request.Query["groupBy"].ToString();
             if (string.IsNullOrWhiteSpace(groupBy)) groupBy = "category";
             return Results.Ok(root.GetRequiredService<BudgetService>().GetTrends(months, groupBy));
+        });
+
+        // Month-end value, contributed/withdrawn and gain of all active investment accounts combined.
+        app.MapGet("/api/budget/investments/trend", (HttpRequest request) =>
+        {
+            int months = int.TryParse(request.Query["months"], out var m) ? m : 12;
+            return Results.Ok(root.GetRequiredService<BudgetService>().GetInvestmentTrend(months));
         });
 
         app.MapGet("/api/budget/recurring", (HttpRequest request) =>
@@ -433,6 +456,34 @@ public static class BudgetApiRegistration
                 var txId = root.GetRequiredService<BudgetService>().SetOpeningBalance(
                     id, body.AmountInput, body.TransactionDate, actor);
                 return Results.Created($"/api/budget/transactions/{txId}", new { id = txId });
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResults.BadRequest(ex.Message, "validation_error");
+            }
+        });
+
+        // Records an investment account's total value (a dated `valuation` row; never spend or income).
+        w.MapPost("/budget/accounts/{id:int}/value", (HttpRequest http, int id, BudgetInvestmentValueRequest? body) =>
+        {
+            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+                return err!;
+            if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
+                return ApiResults.BadRequest("amountInput is required.", "missing_amount");
+            try
+            {
+                // With an Idempotency-Key header a retry returns the first result and writes nothing.
+                var result = root.GetRequiredService<BudgetService>().SetInvestmentValue(
+                    id, body.AmountInput, body.AsOfDate, actor, IdempotencyKey(http));
+                return Results.Created($"/api/budget/transactions/{result.Id}", result);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return ApiResults.NotFound(ex.Message, "not_found");
+            }
+            catch (BudgetConflictException ex)
+            {
+                return ApiResults.Conflict(ex.Message, "transaction_conflict");
             }
             catch (ArgumentException ex)
             {
