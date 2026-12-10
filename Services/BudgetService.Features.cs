@@ -52,11 +52,21 @@ public partial class BudgetService
     {
         using var conn = _db.GetConnection();
         conn.Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+
+        var preDefault = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
+        var postDefault = BudgetAccountBalance.ResolveDefaultAccountId(
+            conn, tx, overrideAccountId: id, overrideIsNonInvestment: null, overrideIsActive: isActive);
+        if (postDefault != preDefault)
+            PinNullTransactionsToAccount(conn, tx, preDefault, actor);
+
         var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "UPDATE BudgetAccounts SET IsActive=$a WHERE Id=$id";
         cmd.Parameters.AddWithValue("$a", isActive ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", id);
         var ok = cmd.ExecuteNonQuery() > 0;
+        tx.Commit();
         if (ok) Audit(actor, "account", id, isActive ? "activate" : "archive");
         return ok;
     }
@@ -122,23 +132,43 @@ public partial class BudgetService
     public int CreateAccount(string name, string accountType, string currency, double? creditLimit, ulong actor,
         string? color = null)
     {
+        var normalizedType = string.IsNullOrWhiteSpace(accountType) ? "checking" : accountType.Trim();
         using var conn = _db.GetConnection();
         conn.Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+
+        if (!BudgetAccountBalance.IsInvestmentTypeSql(normalizedType))
+        {
+            var preDefault = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
+            var postDefault = BudgetAccountBalance.ResolveDefaultAccountId(
+                conn, tx, overrideAccountId: null, overrideIsNonInvestment: null, overrideIsActive: null,
+                includeNewActiveNonInvestment: true);
+            if (postDefault != preDefault)
+                PinNullTransactionsToAccount(conn, tx, preDefault, actor);
+        }
+
         var nextOrder = conn.CreateCommand();
+        nextOrder.Transaction = tx;
         nextOrder.CommandText = "SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM BudgetAccounts";
         var sortOrder = Convert.ToInt32(nextOrder.ExecuteScalar());
         var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = @"
             INSERT INTO BudgetAccounts (Name, AccountType, Currency, CreditLimit, Color, SortOrder)
             VALUES ($n, $t, $c, $lim, $color, $ord)";
         cmd.Parameters.AddWithValue("$n", name.Trim());
-        cmd.Parameters.AddWithValue("$t", string.IsNullOrWhiteSpace(accountType) ? "checking" : accountType.Trim());
+        cmd.Parameters.AddWithValue("$t", normalizedType);
         cmd.Parameters.AddWithValue("$c", string.IsNullOrWhiteSpace(currency) ? "USD" : currency.Trim().ToUpperInvariant());
         cmd.Parameters.AddWithValue("$lim", (object?)creditLimit ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$color", DbColor(color));
         cmd.Parameters.AddWithValue("$ord", sortOrder);
         cmd.ExecuteNonQuery();
-        var id = ReadLastId(conn);
+
+        using var idCmd = conn.CreateCommand();
+        idCmd.Transaction = tx;
+        idCmd.CommandText = "SELECT last_insert_rowid()";
+        var id = Convert.ToInt32(idCmd.ExecuteScalar());
+        tx.Commit();
         Audit(actor, "account", id, "create");
         return id;
     }
@@ -203,20 +233,42 @@ public partial class BudgetService
             var existingCurrency = reader.GetString(1);
             reader.Close();
 
-            var convertingInvestment = nextType != null && IsInvestmentType(existingType) != IsInvestmentType(nextType);
-            var changingCurrency = nextCurrency != null && !string.Equals(existingCurrency.Trim(), nextCurrency, StringComparison.OrdinalIgnoreCase);
+            var existingIsInvestmentSql = BudgetAccountBalance.IsInvestmentTypeSql(existingType);
+            var nextIsInvestmentSql = nextType != null ? BudgetAccountBalance.IsInvestmentTypeSql(nextType) : existingIsInvestmentSql;
+            var convertingInvestment = nextType != null && existingIsInvestmentSql != nextIsInvestmentSql;
+            // Whitespace-only currency differences are not a currency change; the stored value is
+            // normalized on write, so this only affects legacy padded rows.
+            var changingCurrency = nextCurrency != null && !string.Equals(existingCurrency.Trim(), nextCurrency.Trim(), StringComparison.OrdinalIgnoreCase);
 
-            if (convertingInvestment || changingCurrency)
+            var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
+            var prospectiveDefaultAccountId = nextType != null
+                ? BudgetAccountBalance.ResolveDefaultAccountId(conn, tx, id, !nextIsInvestmentSql)
+                : defaultAccountId;
+
+            if (convertingInvestment || changingCurrency || prospectiveDefaultAccountId != defaultAccountId)
             {
                 using var txCheck = conn.CreateCommand();
                 txCheck.Transaction = tx;
-                txCheck.CommandText = "SELECT EXISTS(SELECT 1 FROM BudgetTransactions WHERE AccountId=$id OR TransferToAccountId=$id)";
+                txCheck.CommandText = @"
+                    SELECT EXISTS(
+                        SELECT 1 FROM BudgetTransactions
+                        WHERE AccountId=$id
+                           OR TransferToAccountId=$id
+                           OR (AccountId IS NULL AND ($id=$defaultAccountId OR $defaultChanged=1))
+                    )";
                 txCheck.Parameters.AddWithValue("$id", id);
+                txCheck.Parameters.AddWithValue("$defaultAccountId", defaultAccountId);
+                txCheck.Parameters.AddWithValue("$defaultChanged", prospectiveDefaultAccountId != defaultAccountId ? 1 : 0);
                 if (Convert.ToInt64(txCheck.ExecuteScalar()) != 0)
                 {
                     if (convertingInvestment)
                         throw new ArgumentException("Cannot convert an account with existing transactions to or from an investment account.");
-                    throw new ArgumentException("Cannot change currency on an account with existing transactions.");
+                    if (changingCurrency)
+                        throw new ArgumentException("Cannot change currency on an account with existing transactions.");
+                    // Defensive assertion: with IsInvestmentTypeSql matching SQLite's trim, the two
+                    // branches above cover every reachable default change. Kept so a future
+                    // divergence fails loudly instead of silently reassigning legacy rows.
+                    throw new ArgumentException("Cannot update this account because it would reassign legacy transactions without an account.");
                 }
             }
         }
@@ -227,6 +279,22 @@ public partial class BudgetService
         tx.Commit();
         if (ok) Audit(actor, "account", id, "update");
         return ok;
+    }
+
+    private static void PinNullTransactionsToAccount(
+        SqliteConnection conn, SqliteTransaction tx, int accountId, ulong actor)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE BudgetTransactions SET AccountId=$accountId WHERE AccountId IS NULL";
+        cmd.Parameters.AddWithValue("$accountId", accountId);
+        var moved = cmd.ExecuteNonQuery();
+        if (moved > 0)
+        {
+            AuditInTransaction(
+                conn, tx, actor, "account", accountId, "pin_legacy_rows",
+                new { accountId, rowCount = moved });
+        }
     }
 
     // ——— Tags ———

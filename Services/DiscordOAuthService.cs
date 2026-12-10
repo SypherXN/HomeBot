@@ -160,7 +160,12 @@ public sealed class DiscordOAuthService
             return Results.Redirect($"{fe}/oauth/callback?oauth_error=token_exchange_failed");
         }
 
-        var login = _auth.TryIssueJwtForWebUserByDiscordId(discordId, markDiscordVerified: true);
+        return CompleteCallback(discordId, fe);
+    }
+
+    internal IResult CompleteCallback(string discordId, string fe)
+    {
+        var login = _auth.TryIssueJwtForWebUserByDiscordId(discordId, out var tokenStamp, markDiscordVerified: true);
         if (login is null)
         {
             return Results.Redirect(
@@ -171,7 +176,7 @@ public sealed class DiscordOAuthService
 
         var (_, username, did) = login.Value;
         var exchange = CreateExchangeCode();
-        StoreExchange(exchange, username, did);
+        StoreExchange(exchange, username, did, tokenStamp);
 
         return Results.Redirect($"{fe}/oauth/callback?oauth_code={Uri.EscapeDataString(exchange)}");
     }
@@ -184,6 +189,7 @@ public sealed class DiscordOAuthService
 
         string username;
         string discordUserId;
+        string? expectedTokenStamp;
 
         using (var conn = _db.GetConnection())
         {
@@ -193,7 +199,7 @@ public sealed class DiscordOAuthService
             // caller can receive it (SQLite serializes writers; the loser gets no row).
             cmd.CommandText = @"
                 DELETE FROM WebOAuthExchangeCodes WHERE Code = $c
-                RETURNING Username, DiscordUserId, ExpiresAt";
+                RETURNING Username, DiscordUserId, ExpiresAt, TokenStamp";
             cmd.Parameters.AddWithValue("$c", code.Trim());
 
             using var reader = cmd.ExecuteReader();
@@ -203,6 +209,7 @@ public sealed class DiscordOAuthService
             username = reader.GetString(0);
             discordUserId = reader.GetString(1);
             var expRaw = reader.GetString(2);
+            expectedTokenStamp = reader.IsDBNull(3) ? null : reader.GetString(3);
             reader.Close();
 
             // The row was already removed by the DELETE above.
@@ -216,14 +223,16 @@ public sealed class DiscordOAuthService
             }
         }
 
-        var fresh = _auth.TryIssueJwtForWebUserByDiscordId(discordUserId, out var tokenStamp);
-        if (fresh is null || !string.Equals(fresh.Value.Username, username, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(expectedTokenStamp) ||
+            _auth.TryIssueJwtForWebUserByDiscordId(
+                discordUserId, out var tokenStamp, expectedTokenStamp: expectedTokenStamp) is not { } fresh ||
+            !string.Equals(fresh.Username, username, StringComparison.OrdinalIgnoreCase))
             return ApiResults.BadRequest("Account no longer exists or has changed.", "oauth_account_invalid");
 
         var (rPlain, rExp) = _refreshTokens.IssueForUser(username, discordUserId, tokenStamp);
         var refreshSec = (int)Math.Clamp((rExp - DateTimeOffset.UtcNow).TotalSeconds, 1, int.MaxValue);
         tokens = new DiscordOAuthConsumeResult(
-            fresh.Value.AccessToken,
+            fresh.AccessToken,
             username,
             discordUserId,
             rPlain,
@@ -271,19 +280,20 @@ public sealed class DiscordOAuthService
             "",
             StateCookieOptions(request.IsHttps, TimeSpan.Zero));
 
-    private void StoreExchange(string code, string username, string discordUserId)
+    private void StoreExchange(string code, string username, string discordUserId, string tokenStamp)
     {
         var exp = DateTimeOffset.UtcNow.AddMinutes(2).ToString("o", CultureInfo.InvariantCulture);
         using var conn = _db.GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO WebOAuthExchangeCodes (Code, Username, DiscordUserId, ExpiresAt)
-            VALUES ($c, $u, $d, $e)";
+            INSERT INTO WebOAuthExchangeCodes (Code, Username, DiscordUserId, ExpiresAt, TokenStamp)
+            VALUES ($c, $u, $d, $e, $stamp)";
         cmd.Parameters.AddWithValue("$c", code);
         cmd.Parameters.AddWithValue("$u", username);
         cmd.Parameters.AddWithValue("$d", discordUserId);
         cmd.Parameters.AddWithValue("$e", exp);
+        cmd.Parameters.AddWithValue("$stamp", tokenStamp);
         cmd.ExecuteNonQuery();
     }
 

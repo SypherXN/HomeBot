@@ -160,12 +160,21 @@ public sealed class ApiWebAuthTests : IDisposable
             (await replay.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
         using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
         conn.Open();
-        using var rows = conn.CreateCommand();
-        rows.CommandText = "SELECT TokenHash FROM WebRefreshTokens";
-        using var reader = rows.ExecuteReader();
-        Assert.True(reader.Read());
-        Assert.Equal(WebRefreshTokenService.HashToken(rt2!), reader.GetString(0));
-        Assert.False(reader.Read());
+        using (var rows = conn.CreateCommand())
+        {
+            rows.CommandText = "SELECT TokenHash FROM WebRefreshTokens WHERE ConsumedAt IS NULL";
+            using var reader = rows.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(WebRefreshTokenService.HashToken(rt2!), reader.GetString(0));
+            Assert.False(reader.Read());
+        }
+        using (var tombstone = conn.CreateCommand())
+        {
+            tombstone.CommandText =
+                "SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NOT NULL";
+            tombstone.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(rt1!));
+            Assert.Equal(1, Convert.ToInt32(tombstone.ExecuteScalar()));
+        }
 
         using var c = _app.GetTestClient();
         c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt2!);
@@ -229,9 +238,15 @@ public sealed class ApiWebAuthTests : IDisposable
         using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
         conn.Open();
         using var count = conn.CreateCommand();
-        count.CommandText = "SELECT COUNT(*) FROM WebRefreshTokens WHERE Username = $u";
+        count.CommandText = "SELECT COUNT(*) FROM WebRefreshTokens WHERE Username = $u AND ConsumedAt IS NULL";
         count.Parameters.AddWithValue("$u", username);
         Assert.Equal(1, Convert.ToInt32(count.ExecuteScalar()));
+
+        using var tombstone = conn.CreateCommand();
+        tombstone.CommandText =
+            "SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NOT NULL";
+        tombstone.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(refreshToken!));
+        Assert.Equal(1, Convert.ToInt32(tombstone.ExecuteScalar()));
     }
 
     [Fact]
@@ -567,8 +582,223 @@ public sealed class ApiWebAuthTests : IDisposable
         using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
         conn.Open();
         using var count = conn.CreateCommand();
-        count.CommandText = "SELECT COUNT(*) FROM WebRefreshTokens";
+        count.CommandText = "SELECT COUNT(*) FROM WebRefreshTokens WHERE ConsumedAt IS NULL";
         Assert.Equal(0, Convert.ToInt32(count.ExecuteScalar()));
+
+        using var revoked = conn.CreateCommand();
+        revoked.CommandText = "SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = $h";
+        revoked.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(tokenB!));
+        Assert.Equal(0, Convert.ToInt32(revoked.ExecuteScalar()));
+    }
+
+    [Fact]
+    public async Task Refresh_then_in_flight_logout_with_previous_token_invalidates_replacement()
+    {
+        using var naked = _app.GetTestClient();
+        var tokenA = await BootstrapAndLoginAsync(naked, "logout-after-refresh", "100012");
+
+        using var rotated = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = tokenA });
+        Assert.Equal(HttpStatusCode.OK, rotated.StatusCode);
+        var rotatedDoc = await rotated.Content.ReadFromJsonAsync<JsonElement>();
+        var accessB = rotatedDoc.GetProperty("accessToken").GetString()!;
+        var tokenB = rotatedDoc.GetProperty("refreshToken").GetString()!;
+
+        Assert.Equal(HttpStatusCode.OK, await CheckMeStatusAsync(accessB));
+
+        // Normal in-flight logout carrying the previously read token revokes the replacement too.
+        using var logout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = tokenA });
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'logout-after-refresh'"));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, await CheckMeStatusAsync(accessB));
+        using var nextRefresh = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = tokenB });
+        Assert.Equal(HttpStatusCode.Unauthorized, nextRefresh.StatusCode);
+        Assert.Equal(
+            "refresh_user_missing",
+            (await nextRefresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
+        // Repeating logout with either token stays idempotent.
+        using var repeatA = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = tokenA });
+        Assert.Equal(HttpStatusCode.OK, repeatA.StatusCode);
+        using var repeatB = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = tokenB });
+        Assert.Equal(HttpStatusCode.OK, repeatB.StatusCode);
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'logout-after-refresh'"));
+    }
+
+    [Fact]
+    public async Task Logout_first_then_in_flight_refresh_with_same_token_rejects_refresh()
+    {
+        using var naked = _app.GetTestClient();
+        using var boot = await naked.PostAsJsonAsync(
+            "/api/auth/bootstrap",
+            new { username = "logout-first", password = "password1x", discordUserId = "100013" });
+        Assert.Equal(HttpStatusCode.OK, boot.StatusCode);
+
+        using var login = await naked.PostAsJsonAsync(
+            "/api/auth/login", new { username = "logout-first", password = "password1x" });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var loginDoc = await login.Content.ReadFromJsonAsync<JsonElement>();
+        var accessA = loginDoc.GetProperty("accessToken").GetString()!;
+        var tokenA = loginDoc.GetProperty("refreshToken").GetString()!;
+
+        using var logout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = tokenA });
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+
+        using var refresh = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = tokenA });
+        Assert.Equal(HttpStatusCode.Unauthorized, refresh.StatusCode);
+        Assert.Equal(
+            "refresh_invalid",
+            (await refresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        Assert.Equal(HttpStatusCode.Unauthorized, await CheckMeStatusAsync(accessA));
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'logout-first'"));
+        Assert.Equal(0L, UndoCount("SELECT COUNT(*) FROM WebRefreshTokens WHERE ConsumedAt IS NULL"));
+    }
+
+    [Fact]
+    public async Task Logout_grace_bounds_and_tombstone_pruning_do_not_disturb_active_session()
+    {
+        using var naked = _app.GetTestClient();
+        var token1 = await BootstrapAndLoginAsync(naked, "grace-bounds", "100014");
+
+        using var r1 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = token1 });
+        Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+        var d1 = await r1.Content.ReadFromJsonAsync<JsonElement>();
+        var access2 = d1.GetProperty("accessToken").GetString()!;
+        var token2 = d1.GetProperty("refreshToken").GetString()!;
+
+        // DeleteByPlain preserves rotation tombstones while still removing live rows.
+        var tokens = _services.GetRequiredService<WebRefreshTokenService>();
+        tokens.DeleteByPlain(token1);
+        Assert.Equal(1L, UndoCount($"SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = '{WebRefreshTokenService.HashToken(token1)}'"));
+        var (ephemeralLive, _) = tokens.IssueForUser("grace-bounds", "100014");
+        tokens.DeleteByPlain(ephemeralLive);
+        Assert.Equal(0L, UndoCount($"SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = '{WebRefreshTokenService.HashToken(ephemeralLive)}'"));
+
+        // Past the 2-minute grace window, the spent token does not disturb the active session.
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var age = conn.CreateCommand();
+            age.CommandText = "UPDATE WebRefreshTokens SET ConsumedAt = $c WHERE TokenHash = $h";
+            age.Parameters.AddWithValue(
+                "$c",
+                (DateTimeOffset.UtcNow - TimeSpan.FromMinutes(2) - TimeSpan.FromSeconds(1))
+                    .ToString("o"));
+            age.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(token1));
+            Assert.Equal(1, age.ExecuteNonQuery());
+        }
+
+        using var agedLogout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = token1 });
+        Assert.Equal(HttpStatusCode.OK, agedLogout.StatusCode);
+        Assert.Equal(0L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'grace-bounds'"));
+        Assert.Equal(HttpStatusCode.OK, await CheckMeStatusAsync(access2));
+
+        // Within 2 minutes of rotation but past original ExpiresAt, logout does not disturb the active session.
+        using var r2 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = token2 });
+        Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+        var d2 = await r2.Content.ReadFromJsonAsync<JsonElement>();
+        var access3 = d2.GetProperty("accessToken").GetString()!;
+        var token3 = d2.GetProperty("refreshToken").GetString()!;
+
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var expire = conn.CreateCommand();
+            expire.CommandText = "UPDATE WebRefreshTokens SET ExpiresAt = $e WHERE TokenHash = $h";
+            expire.Parameters.AddWithValue("$e", DateTimeOffset.UtcNow.AddSeconds(-1).ToString("o"));
+            expire.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(token2));
+            Assert.Equal(1, expire.ExecuteNonQuery());
+        }
+
+        using var expiredLogout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = token2 });
+        Assert.Equal(HttpStatusCode.OK, expiredLogout.StatusCode);
+        Assert.Equal(0L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'grace-bounds'"));
+        Assert.Equal(HttpStatusCode.OK, await CheckMeStatusAsync(access3));
+
+        // Successful rotation prunes aged tombstones while retaining the freshly rotated tombstone.
+        using var r3 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = token3 });
+        Assert.Equal(HttpStatusCode.OK, r3.StatusCode);
+        var token4 = (await r3.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("refreshToken").GetString()!;
+
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var age = conn.CreateCommand();
+            age.CommandText = "UPDATE WebRefreshTokens SET ConsumedAt = $c WHERE TokenHash = $h";
+            age.Parameters.AddWithValue(
+                "$c",
+                (DateTimeOffset.UtcNow - WebRefreshTokenService.RotatedLogoutGraceWindow - TimeSpan.FromSeconds(5))
+                    .ToString("o"));
+            age.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(token3));
+            Assert.Equal(1, age.ExecuteNonQuery());
+        }
+
+        using var r4 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = token4 });
+        Assert.Equal(HttpStatusCode.OK, r4.StatusCode);
+        Assert.Equal(0L, UndoCount($"SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = '{WebRefreshTokenService.HashToken(token3)}'"));
+        Assert.Equal(1L, UndoCount($"SELECT COUNT(*) FROM WebRefreshTokens WHERE TokenHash = '{WebRefreshTokenService.HashToken(token4)}' AND ConsumedAt IS NOT NULL"));
+    }
+
+    [Fact]
+    public async Task Stale_generation_and_legacy_null_stamp_tombstones_do_not_disturb_active_session()
+    {
+        using var naked = _app.GetTestClient();
+        var token1 = await BootstrapAndLoginAsync(naked, "stale-gen", "100015");
+
+        using var r1 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = token1 });
+        Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+        var token2 = (await r1.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("refreshToken").GetString()!;
+
+        // Sign out generation 0 with the live token, leaving token1 as a recent generation-0 tombstone.
+        using var logout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = token2 });
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'stale-gen'"));
+
+        // Re-login into generation 1.
+        using var relogin = await naked.PostAsJsonAsync(
+            "/api/auth/login", new { username = "stale-gen", password = "password1x" });
+        Assert.Equal(HttpStatusCode.OK, relogin.StatusCode);
+        var reloginDoc = await relogin.Content.ReadFromJsonAsync<JsonElement>();
+        var accessNew = reloginDoc.GetProperty("accessToken").GetString()!;
+        var tokenNew = reloginDoc.GetProperty("refreshToken").GetString()!;
+
+        // The recent generation-0 tombstone must not disturb generation 1.
+        using var staleLogout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = token1 });
+        Assert.Equal(HttpStatusCode.OK, staleLogout.StatusCode);
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'stale-gen'"));
+        Assert.Equal(HttpStatusCode.OK, await CheckMeStatusAsync(accessNew));
+
+        // Rotate generation 1 and clear TokenStamp to simulate a legacy null-stamp tombstone.
+        using var r2 = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = tokenNew });
+        Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+        var d2 = await r2.Content.ReadFromJsonAsync<JsonElement>();
+        var accessNext = d2.GetProperty("accessToken").GetString()!;
+        var tokenNext = d2.GetProperty("refreshToken").GetString()!;
+
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var clear = conn.CreateCommand();
+            clear.CommandText = "UPDATE WebRefreshTokens SET TokenStamp = NULL WHERE TokenHash = $h";
+            clear.Parameters.AddWithValue("$h", WebRefreshTokenService.HashToken(tokenNew));
+            Assert.Equal(1, clear.ExecuteNonQuery());
+        }
+
+        using var legacyLogout = await naked.PostAsJsonAsync("/api/auth/logout", new { refreshToken = tokenNew });
+        Assert.Equal(HttpStatusCode.OK, legacyLogout.StatusCode);
+        Assert.Equal(1L, UndoCount("SELECT TokenVersion FROM WebUsers WHERE Username = 'stale-gen'"));
+        Assert.Equal(HttpStatusCode.OK, await CheckMeStatusAsync(accessNext));
+
+        using var stillLive = await naked.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = tokenNext });
+        Assert.Equal(HttpStatusCode.OK, stillLive.StatusCode);
+    }
+
+    private async Task<HttpStatusCode> CheckMeStatusAsync(string accessToken)
+    {
+        using var c = _app.GetTestClient();
+        c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var res = await c.GetAsync("/api/auth/me");
+        return res.StatusCode;
     }
 
     private const ulong UndoOwnerId = 100_021;

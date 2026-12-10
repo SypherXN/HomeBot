@@ -1,6 +1,7 @@
 using Discord;
 using Microsoft.Data.Sqlite;
 using Discord.WebSocket;
+using System.Globalization;
 
 /// <summary>
 /// Background worker that checks calendar reminders and posts notifications.
@@ -12,6 +13,8 @@ public class ReminderService
     private readonly ChannelBindingService _binding;
     private readonly NotificationPreferencesService _prefs;
     private readonly WebPushService _push;
+    // ponytail: unbounded in theory, but one entry per misconfigured due reminder per process; a long-idle channel stays quiet.
+    private readonly HashSet<long> _unreachableChannelWarned = new();
 
     public ReminderService(
         DatabaseService db,
@@ -64,39 +67,105 @@ public class ReminderService
             "true",
             StringComparison.OrdinalIgnoreCase);
 
-    private static void WriteSeriesStart(SqliteConnection conn, int id, DateTime nextStart)
+    /// <summary>
+    /// Atomically claims a due occurrence. A one-off row gets <c>ReminderSent = 1</c>; a recurring
+    /// row instead advances <c>StartDateTime</c> to the next occurrence. The compare-and-set matches
+    /// every field the notification text and scheduling depend on (<c>Id</c>, active status, unsent,
+    /// start, offset, recurrence; NULL-safe), so a concurrent reschedule, offset/recurrence edit or
+    /// status change makes this a no-op. <c>Title</c>/<c>AssignedTo</c> are intentionally excluded:
+    /// a mismatch there only changes the mention/wording, not whether the send is safe.
+    /// Returns false (zero rows) when the row changed since the snapshot — the caller must skip.
+    /// </summary>
+    internal static bool TryClaimOccurrence(SqliteConnection conn, DueReminder snapshot)
     {
-        var updateCmd = conn.CreateCommand();
-        updateCmd.CommandText = @"
+        if (!string.IsNullOrWhiteSpace(snapshot.Recurrence) &&
+            TryParseStoredStart(snapshot.Start, out var start))
+        {
+            var next = CalendarRecurrenceAdvance.NextStart(start, snapshot.Recurrence);
+            if (next > start)
+                return TryAdvanceOccurrence(conn, snapshot, next);
+        }
+
+        // One-off row, or a recurring row with an unknown recurrence token: mark sent so it
+        // never re-fires (mirrors the old AdvanceRecurringStart fallback).
+        return TryMarkSentOccurrence(conn, snapshot);
+    }
+
+    /// <summary>Advances a recurring row's start, CAS'd against the full snapshot.</summary>
+    internal static bool TryAdvanceOccurrence(SqliteConnection conn, DueReminder snapshot, DateTime nextStart)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
             UPDATE CalendarItems
             SET StartDateTime = $next, ReminderSent = 0
-            WHERE Id = $id";
-        updateCmd.Parameters.AddWithValue("$next", nextStart.ToString("yyyy-MM-dd HH:mm"));
-        updateCmd.Parameters.AddWithValue("$id", id);
-        updateCmd.ExecuteNonQuery();
+            WHERE Id = $id
+              AND Status = 'active'
+              AND IFNULL(ReminderSent, 0) = 0
+              AND IFNULL(StartDateTime, '') = $start
+              AND IFNULL(ReminderOffset, '') = $offset
+              AND IFNULL(Recurrence, '') = $recurrence";
+        cmd.Parameters.AddWithValue("$next", nextStart.ToString("yyyy-MM-dd HH:mm"));
+        AddSnapshotParams(cmd, snapshot);
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>Marks a one-off row sent, CAS'd against the full snapshot.</summary>
+    internal static bool TryMarkSentOccurrence(SqliteConnection conn, DueReminder snapshot)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            UPDATE CalendarItems
+            SET ReminderSent = 1
+            WHERE Id = $id
+              AND Status = 'active'
+              AND IFNULL(ReminderSent, 0) = 0
+              AND IFNULL(StartDateTime, '') = $start
+              AND IFNULL(ReminderOffset, '') = $offset
+              AND IFNULL(Recurrence, '') = $recurrence";
+        AddSnapshotParams(cmd, snapshot);
+        return cmd.ExecuteNonQuery() == 1;
     }
 
     /// <summary>
-    /// Moves a recurring series start forward one step after a reminder (or skipped instance).
+    /// Releases a claim after a failed send so the next poll retries. Only resets when the row still
+    /// matches the claimed occurrence (start, offset, recurrence); a concurrent reschedule is left
+    /// untouched. Recurring rows are never released: their advance is final by design.
     /// </summary>
-    private static void AdvanceRecurringStart(SqliteConnection conn, int id, DateTime currentStart, string recurrence)
+    internal static bool TryReleaseOccurrence(SqliteConnection conn, DueReminder snapshot)
     {
-        var next = CalendarRecurrenceAdvance.NextStart(currentStart, recurrence);
-        if (next <= currentStart)
-        {
-            // Unknown recurrence — mark sent so we do not spam every poll.
-            var mark = conn.CreateCommand();
-            mark.CommandText = "UPDATE CalendarItems SET ReminderSent = 1 WHERE Id = $id";
-            mark.Parameters.AddWithValue("$id", id);
-            mark.ExecuteNonQuery();
-            return;
-        }
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            UPDATE CalendarItems
+            SET ReminderSent = 0
+            WHERE Id = $id
+              AND Status = 'active'
+              AND ReminderSent = 1
+              AND IFNULL(StartDateTime, '') = $start
+              AND IFNULL(ReminderOffset, '') = $offset
+              AND IFNULL(Recurrence, '') = $recurrence";
+        AddSnapshotParams(cmd, snapshot);
+        return cmd.ExecuteNonQuery() == 1;
+    }
 
-        WriteSeriesStart(conn, id, next);
+    /// <summary>
+    /// Parses the stored start without depending on the host culture's calendar: storage is
+    /// invariant "yyyy-MM-dd HH:mm" (or seconds from ICS import), so a non-Gregorian default
+    /// culture cannot misread it and strand a recurring series.
+    /// </summary>
+    private static bool TryParseStoredStart(string value, out DateTime start) =>
+        DateTime.TryParseExact(value, "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out start)
+        || DateTime.TryParseExact(value, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out start)
+        || DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out start);
+
+    private static void AddSnapshotParams(SqliteCommand cmd, DueReminder snapshot)    {
+        cmd.Parameters.AddWithValue("$id", snapshot.Id);
+        cmd.Parameters.AddWithValue("$start", snapshot.Start);
+        cmd.Parameters.AddWithValue("$offset", snapshot.Offset);
+        cmd.Parameters.AddWithValue("$recurrence", snapshot.Recurrence);
     }
 
     /// <summary>One due-reminder row, copied out of the reader before any async work.</summary>
-    private sealed record DueReminder(
+    internal sealed record DueReminder(
         int Id,
         string Title,
         string Start,
@@ -110,6 +179,13 @@ public class ReminderService
     /// </summary>
     private async Task CheckReminders()
     {
+        // The worker starts with the process, before the gateway reaches Ready. Without a
+        // live socket GetChannel returns null, and a due reminder would then be marked sent
+        // (or a recurring series advanced) without ever being posted. Skip the whole tick
+        // instead; the next poll retries once the connection is up.
+        if (!DiscordGatewayGate.IsConnected(_client.ConnectionState))
+            return;
+
         using var conn = _db.GetConnection();
         conn.Open();
 
@@ -187,7 +263,7 @@ public class ReminderService
             mention = $"<@{assigned.Value}>";
         }
 
-        if (!DateTime.TryParse(startStr, out var start))
+        if (!TryParseStoredStart(startStr, out var start))
             return;
 
         if (!double.TryParse(offsetStr, out var seconds))
@@ -195,6 +271,9 @@ public class ReminderService
 
         var titleForMessage = title;
         var eventTimeForReminder = start;
+        // CAS snapshot: tracks this row's claimed state as we heal/advance it, so every write
+        // matches the exact values the notification was built from.
+        var snap = reminder;
 
         // Heal stuck monthly/yearly rows that never advanced (constant re-fire).
         // If the reminder became due more than ~2 minutes ago, advance without notifying again.
@@ -207,9 +286,13 @@ public class ReminderService
                 now);
             if (healed > start)
             {
-                WriteSeriesStart(conn, id, healed);
+                // Same all-fields CAS as a claim: never rewrite a row that changed since
+                // the snapshot. Zero rows means a concurrent reschedule/edit won — skip it.
+                if (!TryAdvanceOccurrence(conn, snap, healed))
+                    return;
                 start = healed;
                 eventTimeForReminder = healed;
+                snap = snap with { Start = healed.ToString("yyyy-MM-dd HH:mm") };
             }
         }
 
@@ -229,7 +312,9 @@ public class ReminderService
                 {
                     if (suppressSend)
                     {
-                        AdvanceRecurringStart(conn, id, start, recurrence);
+                        // Advance past this suppressed instance with the same CAS; a row that
+                        // changed since the snapshot is left alone.
+                        TryClaimOccurrence(conn, snap);
                         return;
                     }
 
@@ -266,7 +351,29 @@ public class ReminderService
 
         var channel = _client.GetChannel(channelId.Value) as IMessageChannel;
 
-        if (channel != null)
+        if (channel is null)
+        {
+            // A deleted channel or an incomplete cache must not consume the reminder:
+            // log once and leave it unmarked. A one-off can still post on a later tick;
+            // a recurring series heals past the missed occurrence after ~2 minutes.
+            if (_unreachableChannelWarned.Add(id))
+            {
+                Console.WriteLine(
+                    $"[HomeBot Reminder] Reminder #{id} skipped: calendar channel {channelId.Value} is not reachable (not marked sent).");
+            }
+
+            return;
+        }
+
+        _unreachableChannelWarned.Remove(id);
+
+        // Claim BEFORE sending. If the row changed since the snapshot (reschedule, offset/
+        // recurrence edit, cancellation, or an earlier claim), this is a no-op and we skip
+        // the send entirely rather than post a stale occurrence or overwrite the change.
+        if (!TryClaimOccurrence(conn, snap))
+            return;
+
+        try
         {
             await channel.SendMessageAsync(
                 $"⏰ Reminder: {mention}\n" +
@@ -276,23 +383,14 @@ public class ReminderService
                 allowedMentions: AllowedMentions.All
             );
         }
-
-        // Persist sent state before the best-effort DM/push notifications: a prefs, DM or
-        // push failure must not re-send the primary channel reminder every poll.
-        if (!string.IsNullOrWhiteSpace(recurrence))
+        catch
         {
-            AdvanceRecurringStart(conn, id, start, recurrence);
-        }
-        else
-        {
-            var updateCmd = conn.CreateCommand();
-            updateCmd.CommandText = @"
-                UPDATE CalendarItems
-                SET ReminderSent = 1
-                WHERE Id = $id";
-
-            updateCmd.Parameters.AddWithValue("$id", id);
-            updateCmd.ExecuteNonQuery();
+            // Send failed after the claim: release a one-off so the next poll retries, but only
+            // if the row still matches what we claimed. A recurring series already advanced in
+            // the claim; its occurrence is skipped by design (no duplicate sends).
+            if (string.IsNullOrWhiteSpace(snap.Recurrence))
+                TryReleaseOccurrence(conn, snap);
+            throw;
         }
 
         if (ShouldSendCalendarReminderDm() &&

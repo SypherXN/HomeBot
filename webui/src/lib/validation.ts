@@ -1,5 +1,4 @@
-/** Non-zero numeric Discord snowflake string (JS safe integer range in UI). */
+/** Non-zero Discord snowflake string, without converting it to a JS number. */
 export function validActorId(raw: string): boolean {
-  const t = raw.trim();
-  return /^\d+$/.test(t) && t !== "0";
+  return /^\+?0*[1-9]\d*$/.test(raw.trim());
 }

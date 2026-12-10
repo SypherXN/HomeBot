@@ -30,6 +30,12 @@ public sealed class WebRefreshTokenService
         }
     }
 
+    /// <summary>
+    /// Short grace window allowing an in-flight logout with a just-rotated refresh token
+    /// to still revoke the account's current generation (never past the token's original expiry).
+    /// </summary>
+    internal static readonly TimeSpan RotatedLogoutGraceWindow = TimeSpan.FromMinutes(2);
+
     public static string HashToken(string plain) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(plain)));
 
@@ -98,12 +104,17 @@ public sealed class WebRefreshTokenService
 
         using var sel = conn.CreateCommand();
         sel.Transaction = tx;
-        // ConsumedAt only guards legacy tombstones; ReplacementTokenHash is no longer used.
-        sel.CommandText = @"
-            SELECT Username, DiscordUserId, ExpiresAt, TokenStamp
-            FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NULL";
+        // Refresh only consumes live rows; logout also honors recent rotation tombstones within RotatedLogoutGraceWindow.
+        sel.CommandText = revoke
+            ? @"
+                SELECT Username, DiscordUserId, ExpiresAt, TokenStamp, ConsumedAt
+                FROM WebRefreshTokens WHERE TokenHash = $h"
+            : @"
+                SELECT Username, DiscordUserId, ExpiresAt, TokenStamp, ConsumedAt
+                FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NULL";
         sel.Parameters.AddWithValue("$h", hash);
         string username, discordUserId, expRaw;
+        string? consumedRaw;
         using (var r = sel.ExecuteReader())
         {
             if (!r.Read())
@@ -113,28 +124,30 @@ public sealed class WebRefreshTokenService
             discordUserId = r.GetString(1).Trim();
             expRaw = r.GetString(2);
             tokenStamp = r.IsDBNull(3) ? "" : r.GetString(3);
+            consumedRaw = r.IsDBNull(4) ? null : r.GetString(4);
         }
 
+        var now = DateTimeOffset.UtcNow;
         var valid = DateTimeOffset.TryParse(
                 expRaw,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.RoundtripKind,
                 out var exp) &&
-            DateTimeOffset.UtcNow <= exp;
+            now <= exp;
 
-        // Only the request that deletes the presented row may insert a replacement.
-        if (DeleteByHash(conn, hash, tx) != 1)
-            return null;
-
-        if (!valid || username.Length == 0 || discordUserId.Length == 0)
+        if (!valid || username.Length == 0 || discordUserId.Length == 0 ||
+            (revoke && consumedRaw is not null && !IsWithinLogoutGrace(consumedRaw, exp, now)))
         {
-            tx.Commit();
+            if (DeleteRowByHash(conn, hash, liveOnly: !revoke, tx) == 1)
+                tx.Commit();
             return null;
         }
 
         var currentUsername = TryFindActiveUsername(conn, tx, discordUserId, username, tokenStamp, out var currentDiscordId);
         if (currentUsername is null)
         {
+            if (DeleteRowByHash(conn, hash, liveOnly: !revoke, tx) != 1)
+                return null;
             tx.Commit();
             accountChanged = true;
             return null;
@@ -142,7 +155,11 @@ public sealed class WebRefreshTokenService
 
         if (revoke)
         {
-            // The same write transaction consumes the valid refresh token and revokes its account generation.
+            if (DeleteRowByHash(conn, hash, liveOnly: false, tx) != 1)
+                return null;
+
+            // The same write transaction consumes the valid refresh token (or recent rotation tombstone)
+            // and revokes its current account generation.
             using var bump = conn.CreateCommand();
             bump.Transaction = tx;
             bump.CommandText = "UPDATE WebUsers SET TokenVersion = TokenVersion + 1 WHERE Username = $u COLLATE NOCASE";
@@ -152,7 +169,12 @@ public sealed class WebRefreshTokenService
             return null;
         }
 
+        // Only the request that marks the presented live row consumed may insert a replacement.
+        if (MarkConsumedByHash(conn, hash, now, tx) != 1)
+            return null;
+
         var (newToken, expiresAt) = InsertForUser(conn, currentUsername, currentDiscordId, tokenStamp, tx);
+        PruneAgedTombstones(conn, tx, now);
 
         tx.Commit();
         return (newToken, expiresAt, currentUsername, currentDiscordId);
@@ -193,17 +215,77 @@ public sealed class WebRefreshTokenService
         var hash = HashToken(plain.Trim());
         using var conn = _db.GetConnection();
         conn.Open();
-        DeleteByHash(conn, hash);
+        DeleteRowByHash(conn, hash, liveOnly: true);
     }
 
     /// <summary>Revokes the account's current web sessions when presented with a valid refresh token.</summary>
     public void RevokePlain(string plain) => _ = Consume(plain, revoke: true, out _, out _);
 
-    private static int DeleteByHash(SqliteConnection conn, string hash, SqliteTransaction? tx = null)
+    private static bool IsWithinLogoutGrace(string? consumedRaw, DateTimeOffset exp, DateTimeOffset now) =>
+        DateTimeOffset.TryParse(
+            consumedRaw,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out var consumedAt) &&
+        now <= exp &&
+        consumedAt <= now &&
+        now - consumedAt <= RotatedLogoutGraceWindow;
+
+    private static int MarkConsumedByHash(
+        SqliteConnection conn, string hash, DateTimeOffset consumedAt, SqliteTransaction tx)
+    {
+        using var upd = conn.CreateCommand();
+        upd.Transaction = tx;
+        upd.CommandText = "UPDATE WebRefreshTokens SET ConsumedAt = $c WHERE TokenHash = $h AND ConsumedAt IS NULL";
+        upd.Parameters.AddWithValue("$c", consumedAt.ToString("o", CultureInfo.InvariantCulture));
+        upd.Parameters.AddWithValue("$h", hash);
+        return upd.ExecuteNonQuery();
+    }
+
+    private static void PruneAgedTombstones(SqliteConnection conn, SqliteTransaction tx, DateTimeOffset now)
+    {
+        List<long>? expiredIds = null;
+        using (var sel = conn.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT Id, ConsumedAt, ExpiresAt FROM WebRefreshTokens WHERE ConsumedAt IS NOT NULL";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                var consumedRaw = r.IsDBNull(1) ? null : r.GetString(1);
+                var expRaw = r.IsDBNull(2) ? null : r.GetString(2);
+                var validExp = DateTimeOffset.TryParse(
+                    expRaw,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind,
+                    out var exp);
+                if (!validExp || !IsWithinLogoutGrace(consumedRaw, exp, now))
+                    (expiredIds ??= new List<long>()).Add(r.GetInt64(0));
+            }
+        }
+
+        if (expiredIds is null)
+            return;
+
+        using var del = conn.CreateCommand();
+        del.Transaction = tx;
+        del.CommandText = "DELETE FROM WebRefreshTokens WHERE Id = $id";
+        var idParam = del.Parameters.Add("$id", SqliteType.Integer);
+        foreach (var id in expiredIds)
+        {
+            idParam.Value = id;
+            del.ExecuteNonQuery();
+        }
+    }
+
+    private static int DeleteRowByHash(
+        SqliteConnection conn, string hash, bool liveOnly, SqliteTransaction? tx = null)
     {
         using var del = conn.CreateCommand();
         del.Transaction = tx;
-        del.CommandText = "DELETE FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NULL";
+        del.CommandText = liveOnly
+            ? "DELETE FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NULL"
+            : "DELETE FROM WebRefreshTokens WHERE TokenHash = $h";
         del.Parameters.AddWithValue("$h", hash);
         return del.ExecuteNonQuery();
     }

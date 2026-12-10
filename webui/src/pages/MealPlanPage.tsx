@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { validActorId } from "../lib/validation";
@@ -66,37 +66,68 @@ export default function MealPlanPage() {
   const [shopBusy, setShopBusy] = useState(false);
   const [copyBusy, setCopyBusy] = useState(false);
   const loadSeqRef = useRef(0);
+  // Search text is user state, not session state: clear it only when the acting user changes.
+  const prevActorRef = useRef(actor);
+  // Closures retain this identity; only the committed identity can publish results.
+  const authIdentity = useMemo(() => ({ tok, actor }), [tok, actor]);
+  const authRef = useRef<typeof authIdentity | null>(null);
+  const [sheetGeneration, setSheetGeneration] = useState(0);
+  const isCurrentAuth = useCallback(
+    () => canAuth && authRef.current === authIdentity,
+    [canAuth, authIdentity]
+  );
+
+  useLayoutEffect(() => {
+    authRef.current = authIdentity;
+    setRecipes([]);
+    setEntries([]);
+    setErr(null);
+    setBanner(null);
+    setLoading(false);
+    setViewRecipe(null);
+    setAssignTarget(null);
+    setCreateOpen(false);
+    if (!canAuth || prevActorRef.current !== actor) setRecipeQuery("");
+    prevActorRef.current = actor;
+    setBusyEntryId(null);
+    setRecipeBusy(false);
+    setShopBusy(false);
+    setCopyBusy(false);
+    // Drop form drafts and keep old async submits from touching the new forms.
+    setSheetGeneration((generation) => generation + 1);
+    return () => {
+      authRef.current = null;
+    };
+  }, [authIdentity]);
 
   const load = useCallback(async () => {
+    if (!isCurrentAuth()) return;
     const seq = ++loadSeqRef.current;
-    if (!canAuth) {
-      setLoading(false);
-      return;
-    }
     setErr(null);
     setLoading(true);
     try {
       const [r, p] = await Promise.all([getMealRecipes(tok), getMealPlan(tok, range.from, range.to)]);
-      if (seq !== loadSeqRef.current) return;
+      if (!isCurrentAuth() || seq !== loadSeqRef.current) return;
       setRecipes(r.recipes);
       setEntries(p.entries);
     } catch (e) {
-      if (seq !== loadSeqRef.current) return;
+      if (!isCurrentAuth() || seq !== loadSeqRef.current) return;
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (isCurrentAuth() && seq === loadSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [canAuth, tok, range.from, range.to]);
+  }, [isCurrentAuth, tok, range.from, range.to]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   function showBanner(kind: "ok" | "err", text: string) {
-    setBanner({ kind, text });
-    window.setTimeout(() => setBanner(null), 5000);
+    const next = { kind, text };
+    setBanner(next);
+    window.setTimeout(() => setBanner((current) => current === next ? null : current), 5000);
   }
 
   const entriesByKey = useMemo(() => {
@@ -131,8 +162,13 @@ export default function MealPlanPage() {
     notes?: string;
     addToCalendar?: boolean;
   }) {
-    await postMealPlanEntry(tok, input, canActor ? actor : undefined);
-    await load();
+    if (!isCurrentAuth()) return;
+    try {
+      await postMealPlanEntry(tok, input, canActor ? actor : undefined);
+      if (isCurrentAuth()) await load();
+    } catch (e) {
+      if (isCurrentAuth()) throw e;
+    }
   }
 
   async function handleCreateRecipe(input: {
@@ -142,70 +178,85 @@ export default function MealPlanPage() {
     instructions?: string;
     servings?: number;
   }) {
-    await postMealRecipe(tok, input);
-    showBanner("ok", `Saved “${input.name}”.`);
-    await load();
+    if (!isCurrentAuth()) return;
+    try {
+      await postMealRecipe(tok, input);
+      if (!isCurrentAuth()) return;
+      showBanner("ok", `Saved “${input.name}”.`);
+      await load();
+    } catch (e) {
+      if (isCurrentAuth()) throw e;
+    }
   }
 
   async function handleDeleteRecipe(recipe: MealRecipe) {
+    if (!isCurrentAuth()) return;
     setRecipeBusy(true);
     try {
-      await deleteMealRecipe(tok, recipe.id);
+      await deleteMealRecipe(tok, recipe.id, canActor ? actor : undefined);
+      if (!isCurrentAuth()) return;
       setViewRecipe(null);
       showBanner("ok", `Deleted “${recipe.name}”.`);
       await load();
     } catch (e) {
-      showBanner("err", e instanceof Error ? e.message : String(e));
+      if (isCurrentAuth()) showBanner("err", e instanceof Error ? e.message : String(e));
     } finally {
-      setRecipeBusy(false);
+      if (isCurrentAuth()) setRecipeBusy(false);
     }
   }
 
   async function handleRemoveEntry(entry: MealPlanEntry) {
+    if (!isCurrentAuth()) return;
     setBusyEntryId(entry.id);
     try {
-      await deleteMealPlanEntry(tok, entry.id);
-      await load();
+      await deleteMealPlanEntry(tok, entry.id, canActor ? actor : undefined);
+      if (isCurrentAuth()) await load();
+    } catch (e) {
+      if (isCurrentAuth()) setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyEntryId(null);
+      if (isCurrentAuth()) setBusyEntryId(null);
     }
   }
 
   async function handleEntryToBuy(entry: MealPlanEntry) {
-    if (!canActor) return;
+    if (!canActor || !isCurrentAuth()) return;
     setBusyEntryId(entry.id);
     try {
       const r = await postMealPlanAddToBuy(tok, entry.id, actor);
+      if (!isCurrentAuth()) return;
       showBanner("ok", `Added ${r.added} ingredient(s) to the buy list.`);
     } catch (e) {
-      showBanner("err", e instanceof Error ? e.message : String(e));
+      if (isCurrentAuth()) showBanner("err", e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyEntryId(null);
+      if (isCurrentAuth()) setBusyEntryId(null);
     }
   }
 
   async function handleWeekToBuy() {
-    if (!canActor || plannedRecipeEntries.length === 0) return;
+    if (!canActor || !isCurrentAuth() || plannedRecipeEntries.length === 0) return;
     setShopBusy(true);
     try {
       let added = 0;
       for (const e of plannedRecipeEntries) {
         const r = await postMealPlanAddToBuy(tok, e.id, actor);
+        if (!isCurrentAuth()) return;
         added += r.added;
       }
       showBanner("ok", `Added ${added} ingredient(s) from ${plannedRecipeEntries.length} meal(s) to the buy list.`);
     } catch (e) {
-      showBanner("err", e instanceof Error ? e.message : String(e));
+      if (isCurrentAuth()) showBanner("err", e instanceof Error ? e.message : String(e));
     } finally {
-      setShopBusy(false);
+      if (isCurrentAuth()) setShopBusy(false);
     }
   }
 
   async function handleCopyLastWeek() {
+    if (!isCurrentAuth()) return;
     setCopyBusy(true);
     try {
       const prev = weekDays(weekOffset - 1);
       const prevEntries = (await getMealPlan(tok, fmt(prev[0]), fmt(prev[6]))).entries;
+      if (!isCurrentAuth()) return;
       if (prevEntries.length === 0) {
         showBanner("err", "Nothing planned last week to copy.");
         return;
@@ -224,13 +275,14 @@ export default function MealPlanPage() {
           },
           canActor ? actor : undefined
         );
+        if (!isCurrentAuth()) return;
       }
       showBanner("ok", `Copied ${prevEntries.length} meal(s) from last week.`);
       await load();
     } catch (e) {
-      showBanner("err", e instanceof Error ? e.message : String(e));
+      if (isCurrentAuth()) showBanner("err", e instanceof Error ? e.message : String(e));
     } finally {
-      setCopyBusy(false);
+      if (isCurrentAuth()) setCopyBusy(false);
     }
   }
 
@@ -497,22 +549,34 @@ export default function MealPlanPage() {
         </>
       )}
 
-      <MealSlotSheet
-        target={assignTarget}
-        recipes={recipes}
-        canActor={canActor}
-        onClose={() => setAssignTarget(null)}
-        onAssign={handleAssign}
-      />
-      <RecipeSheet
-        recipe={viewRecipe}
-        canActor={canActor}
-        busy={recipeBusy}
-        onClose={() => setViewRecipe(null)}
-        onPlan={planRecipe}
-        onDelete={(r) => void handleDeleteRecipe(r)}
-      />
-      <RecipeCreateSheet open={createOpen} onClose={() => setCreateOpen(false)} onCreate={handleCreateRecipe} />
+      {canAuth && (
+        <Fragment key={sheetGeneration}>
+          <MealSlotSheet
+            target={assignTarget}
+            recipes={recipes}
+            canActor={canActor}
+            onClose={() => {
+              if (isCurrentAuth()) setAssignTarget(null);
+            }}
+            onAssign={handleAssign}
+          />
+          <RecipeSheet
+            recipe={viewRecipe}
+            canActor={canActor}
+            busy={recipeBusy}
+            onClose={() => setViewRecipe(null)}
+            onPlan={planRecipe}
+            onDelete={(r) => void handleDeleteRecipe(r)}
+          />
+          <RecipeCreateSheet
+            open={createOpen}
+            onClose={() => {
+              if (isCurrentAuth()) setCreateOpen(false);
+            }}
+            onCreate={handleCreateRecipe}
+          />
+        </Fragment>
+      )}
     </div>
   );
 }

@@ -30,7 +30,8 @@ public static class HomeBotApiRegistration
     internal static bool TryActor(HttpContext http, out ulong actor, out IResult? error) =>
         TryActor(http, null, out actor, out error);
 
-    private static bool TryActor(HttpContext http, ulong? bodyActor, out ulong actor, out IResult? error)
+    private static bool TryActor(HttpContext http, ulong? bodyActor, out ulong actor, out IResult? error,
+        bool allowOmittedActor = false)
     {
         actor = 0;
         error = null;
@@ -44,6 +45,8 @@ public static class HomeBotApiRegistration
                 return true;
             }
             if (ulong.TryParse(query["actorUserId"], out actor) && actor != 0)
+                return true;
+            if (allowOmittedActor)
                 return true;
             error = ApiResults.BadRequest(
                 "Non-zero query parameter 'actorUserId' (Discord user id) is required.",
@@ -479,7 +482,7 @@ public static class HomeBotApiRegistration
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err, allowOmittedActor: true))
                 return err!;
             var count = root.GetRequiredService<BuyService>().BulkCompleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
@@ -491,7 +494,7 @@ public static class HomeBotApiRegistration
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err, allowOmittedActor: true))
                 return err!;
             var count = root.GetRequiredService<BuyService>().BulkDeleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
@@ -649,7 +652,7 @@ public static class HomeBotApiRegistration
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err, allowOmittedActor: true))
                 return err!;
             var count = root.GetRequiredService<WishlistService>().BulkCompleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
@@ -661,7 +664,7 @@ public static class HomeBotApiRegistration
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err, allowOmittedActor: true))
                 return err!;
             var count = root.GetRequiredService<WishlistService>().BulkDeleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });

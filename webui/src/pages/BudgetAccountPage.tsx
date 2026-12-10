@@ -58,6 +58,7 @@ export default function BudgetAccountPage() {
   const [deleteTarget, setDeleteTarget] = useState<BudgetTransactionListItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [accounts, setAccounts] = useState<BudgetAccount[]>([]);
+  const [itemsMonth, setItemsMonth] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +88,7 @@ export default function BudgetAccountPage() {
       setAccount(accts.find((a) => String(a.id) === accountId) ?? null);
       setCategories(cats);
       setItems(txs.items);
+      setItemsMonth(month);
       setHasNext(txs.hasNext);
       setPage(0);
     } catch (e) {
@@ -114,6 +116,7 @@ export default function BudgetAccountPage() {
       const txs = await getBudgetTransactions(tok, next, { month, accountId });
       if (seq !== loadSeqRef.current) return;
       setItems((prev) => [...prev, ...txs.items]);
+      setItemsMonth(month);
       setHasNext(txs.hasNext);
       setPage(next);
     } catch (e) {
@@ -243,7 +246,11 @@ export default function BudgetAccountPage() {
       </div>
 
       <section className="hb-card overflow-hidden">
-        {items.length === 0 ? (
+        {itemsMonth !== month ? (
+          <p className="p-4 text-sm text-slate-500">
+            {error ? "Couldn't load this month's transactions." : "Loading…"}
+          </p>
+        ) : items.length === 0 ? (
           <p className="p-4 text-sm text-slate-500">No transactions for {formatMonthLong(month)} on this account.</p>
         ) : (
           groups.map((group) => (
@@ -276,7 +283,7 @@ export default function BudgetAccountPage() {
             </div>
           ))
         )}
-        {hasNext && (
+        {itemsMonth === month && hasNext && (
           <button
             type="button"
             disabled={loading || loadingMore}

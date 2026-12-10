@@ -8,6 +8,8 @@ artifacts/
 publish/
 publish.new/
 publish.old/
+publish.failed/
+.update-homebot.lock
 TestResults/
 *.user
 *.userosscache

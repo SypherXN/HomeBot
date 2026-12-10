@@ -17,7 +17,7 @@ public partial class BudgetService
         "lower(trim(AccountType)) = '" + BudgetAccountBalance.InvestmentAccountType + "'";
 
     private static bool IsInvestmentType(string? accountType) =>
-        (accountType ?? "").Trim().Equals(BudgetAccountBalance.InvestmentAccountType, StringComparison.OrdinalIgnoreCase);
+        BudgetAccountBalance.IsInvestmentTypeSql(accountType);
 
     private static bool IsInvestmentAccount(SqliteConnection conn, SqliteTransaction? tx, int accountId)
     {

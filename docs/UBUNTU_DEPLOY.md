@@ -283,10 +283,15 @@ sudo bash /opt/homebot/app/scripts/ubuntu/update-homebot.sh
 The update script:
 
 1. Verifies **`.env`** has required secrets.
-2. **Stops** **`homebot.service`**
-3. Runs **`git pull --ff-only`** as **`homebot`**
-4. Runs **`dotnet publish`**
-5. **Starts** the service again
+2. Pulls with **`git pull --ff-only`** as **`homebot`** and stages the publish while the service runs.
+3. Stops **`homebot.service`**, snapshots SQLite, and activates the staged build.
+4. Starts the service and waits for it to be active and the health endpoint to return HTTP 2xx.
+
+Updater settings can go in the app's `.env`; nonempty exported values take precedence:
+
+- `HOMEBOT_BACKUP_KEEP_DAYS` (default `14`): only prunes pre-update snapshots; `0` disables pruning.
+- `HOMEBOT_HEALTH_URL` (default `http://127.0.0.1:5050/api/health`): HTTP(S) readiness endpoint.
+- `HOMEBOT_HEALTH_TIMEOUT_SECONDS` (default `30`): positive whole seconds for readiness polling.
 
 **Manual equivalent:**
 

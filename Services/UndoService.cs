@@ -319,7 +319,10 @@ public class UndoService
                     if (item == null)
                         return UndoApplyResult.Fail("❌ Failed to restore budget transaction.");
 
-                    var defaultAccountId = ResolveDefaultAccountId(conn, tx);
+                    var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
+                    var validationError = BudgetAccountBalance.ValidateRestore(conn, tx, item, defaultAccountId);
+                    if (validationError != null)
+                        return UndoApplyResult.Fail(validationError);
 
                     var cmd = NewCommand();
                     cmd.CommandText = @"

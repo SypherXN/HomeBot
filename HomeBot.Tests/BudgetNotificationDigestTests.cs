@@ -1,9 +1,24 @@
+using Discord;
+using Discord.WebSocket;
 using Xunit;
 
 namespace HomeBot.Tests;
 
 public sealed class BudgetNotificationDigestTests
 {
+    [Fact]
+    public void Gateway_gate_skips_sends_until_the_socket_is_connected()
+    {
+        Assert.False(DiscordGatewayGate.IsConnected((ConnectionState?)null));
+        Assert.False(DiscordGatewayGate.IsConnected(ConnectionState.Connecting));
+        Assert.False(DiscordGatewayGate.IsConnected(ConnectionState.Disconnecting));
+        Assert.False(DiscordGatewayGate.IsConnected(ConnectionState.Disconnected));
+        Assert.True(DiscordGatewayGate.IsConnected(ConnectionState.Connected));
+
+        // No client assigned yet: the workers start before Program constructs/assigns it.
+        Assert.False(DiscordGatewayGate.IsConnected(new DiscordSocketHolder()));
+    }
+
     [Fact]
     public void IsDigestDueNow_matches_configured_day_and_hour()
     {

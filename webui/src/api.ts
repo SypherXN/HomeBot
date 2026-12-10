@@ -5,6 +5,7 @@ import {
   type AuthAccessRefreshedDetail,
 } from "./auth/storageKeys";
 import { getApiBaseUrl } from "./apiBaseUrl";
+import { validActorId } from "./lib/validation";
 
 /**
  * Digit-only Discord snowflake for JSON bodies where the API uses Snowflake*JsonConverter on ulong.
@@ -734,8 +735,16 @@ export function postMealRecipe(
   return apiJson<{ ok: boolean; id: number }>("/api/meals/recipes", { token, method: "POST", body });
 }
 
-export function deleteMealRecipe(token: string, id: number) {
-  return apiJson<{ ok: boolean }>(`/api/meals/recipes/${id}`, { token, method: "DELETE" });
+function mealDeletePath(path: string, actorUserId?: string): string {
+  const actor = actorUserId?.trim();
+  return actor && validActorId(actor) ? mergeQuery(path, { actorUserId: actor.replace(/^\+/, "") }) : path;
+}
+
+export function deleteMealRecipe(token: string, id: number, actorUserId?: string) {
+  return apiJson<{ ok: boolean }>(mealDeletePath(`/api/meals/recipes/${id}`, actorUserId), {
+    token,
+    method: "DELETE",
+  });
 }
 
 export function getMealPlan(token: string, from: string, to: string) {
@@ -768,8 +777,11 @@ export function postMealPlanEntry(
   });
 }
 
-export function deleteMealPlanEntry(token: string, id: number) {
-  return apiJson<{ ok: boolean }>(`/api/meals/plan/${id}`, { token, method: "DELETE" });
+export function deleteMealPlanEntry(token: string, id: number, actorUserId?: string) {
+  return apiJson<{ ok: boolean }>(mealDeletePath(`/api/meals/plan/${id}`, actorUserId), {
+    token,
+    method: "DELETE",
+  });
 }
 
 export function postMealPlanAddToBuy(token: string, planEntryId: number, actorUserId: string) {

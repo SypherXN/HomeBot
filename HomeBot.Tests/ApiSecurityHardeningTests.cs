@@ -191,6 +191,91 @@ public sealed class ApiSecurityHardeningTests : IDisposable
         using var staticBulk = await host.Client.PostAsJsonAsync(
             $"/api/buy/items/bulk-delete?actorUserId={OtherActor}", new { ids = new[] { trustedId } });
         Assert.Equal(HttpStatusCode.OK, staticBulk.StatusCode);
+
+        using var staticItem = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items?actorUserId={OtherActor}", new { name = "Legacy bulk actor" });
+        Assert.Equal(HttpStatusCode.Created, staticItem.StatusCode);
+        var staticItemId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'Legacy bulk actor' LIMIT 1");
+        using var omittedBulk = await host.Client.PostAsJsonAsync(
+            "/api/buy/items/bulk-complete", new { ids = new[] { staticItemId } });
+        Assert.Equal(HttpStatusCode.OK, omittedBulk.StatusCode);
+        Assert.Equal(1, (await omittedBulk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("count").GetInt32());
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {staticItemId} AND Status = 'completed' AND PurchasedBy = 0"));
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM ActionLog WHERE UserId = 0 AND ActionType = 'complete' AND EntityType = 'buy' AND EntityId = {staticItemId}"));
+
+        using var zeroItem = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items?actorUserId={OtherActor}", new { name = "Zero bulk actor" });
+        Assert.Equal(HttpStatusCode.Created, zeroItem.StatusCode);
+        var zeroItemId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'Zero bulk actor' LIMIT 1");
+        using var zeroBulk = await host.Client.PostAsJsonAsync(
+            "/api/buy/items/bulk-complete", new { ids = new[] { zeroItemId }, actorUserId = 0 });
+        Assert.Equal(HttpStatusCode.OK, zeroBulk.StatusCode);
+        Assert.Equal(1, (await zeroBulk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("count").GetInt32());
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {zeroItemId} AND Status = 'completed' AND PurchasedBy = 0"));
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM ActionLog WHERE UserId = 0 AND ActionType = 'complete' AND EntityType = 'buy' AND EntityId = {zeroItemId}"));
+
+        using var bodyAndQueryItem = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items?actorUserId={OtherActor}", new { name = "Body query actor" });
+        Assert.Equal(HttpStatusCode.Created, bodyAndQueryItem.StatusCode);
+        var bodyAndQueryId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'Body query actor' LIMIT 1");
+        using var bodyAndQueryBulk = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items/bulk-complete?actorUserId={OtherActor}",
+            new { ids = new[] { bodyAndQueryId }, actorUserId = 0 });
+        Assert.Equal(HttpStatusCode.OK, bodyAndQueryBulk.StatusCode);
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {bodyAndQueryId} AND Status = 'completed' AND PurchasedBy = {OtherActor}"));
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM ActionLog WHERE UserId = {OtherActor} AND ActionType = 'complete' AND EntityId = {bodyAndQueryId}"));
+
+        using var queryZeroItem = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items?actorUserId={OtherActor}", new { name = "Query zero actor" });
+        Assert.Equal(HttpStatusCode.Created, queryZeroItem.StatusCode);
+        var queryZeroId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'Query zero actor' LIMIT 1");
+        using var queryZeroBulk = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items/bulk-complete?actorUserId=0", new { ids = new[] { queryZeroId } });
+        Assert.Equal(HttpStatusCode.OK, queryZeroBulk.StatusCode);
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {queryZeroId} AND PurchasedBy = 0"));
+
+        using var staticNoActor = await host.Client.PostAsJsonAsync(
+            "/api/buy/items", new { name = "Actor still required elsewhere" });
+        Assert.Equal(HttpStatusCode.BadRequest, staticNoActor.StatusCode);
+        Assert.Equal("actor_required", (await staticNoActor.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
+        using var webItem = await web.PostAsJsonAsync("/api/buy/items", new { name = "JWT bulk actor" });
+        Assert.Equal(HttpStatusCode.Created, webItem.StatusCode);
+        var webItemId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'JWT bulk actor' LIMIT 1");
+        using var webBulk = await web.PostAsJsonAsync(
+            "/api/buy/items/bulk-complete", new { ids = new[] { webItemId } });
+        Assert.Equal(HttpStatusCode.OK, webBulk.StatusCode);
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {webItemId} AND Status = 'completed' AND PurchasedBy = {Actor}"));
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM ActionLog WHERE UserId = {Actor} AND ActionType = 'complete' AND EntityType = 'buy' AND EntityId = {webItemId}"));
+        using var webZeroBodyItem = await web.PostAsJsonAsync("/api/buy/items", new { name = "JWT zero body" });
+        Assert.Equal(HttpStatusCode.Created, webZeroBodyItem.StatusCode);
+        var webZeroBodyId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'JWT zero body' LIMIT 1");
+        using var webZeroBodyBulk = await web.PostAsJsonAsync(
+            "/api/buy/items/bulk-complete", new { ids = new[] { webZeroBodyId }, actorUserId = 0 });
+        Assert.Equal(HttpStatusCode.OK, webZeroBodyBulk.StatusCode);
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {webZeroBodyId} AND PurchasedBy = {Actor}"));
+        using var webZeroQueryBulk = await web.PostAsJsonAsync(
+            "/api/buy/items/bulk-complete?actorUserId=0", new { ids = new[] { webZeroBodyId } });
+        Assert.Equal(HttpStatusCode.Forbidden, webZeroQueryBulk.StatusCode);
+        Assert.Equal("actor_mismatch", (await webZeroQueryBulk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
+        using var deleteItem = await host.Client.PostAsJsonAsync(
+            $"/api/buy/items?actorUserId={OtherActor}", new { name = "Omitted delete actor" });
+        Assert.Equal(HttpStatusCode.Created, deleteItem.StatusCode);
+        var deleteId = (int)Scalar(host, "SELECT Id FROM BuyItems WHERE Name = 'Omitted delete actor' LIMIT 1");
+        using var omittedDelete = await host.Client.PostAsJsonAsync(
+            "/api/buy/items/bulk-delete", new { ids = new[] { deleteId } });
+        Assert.Equal(HttpStatusCode.OK, omittedDelete.StatusCode);
+        Assert.Equal(0L, Scalar(host, $"SELECT COUNT(*) FROM BuyItems WHERE Id = {deleteId}"));
+
+        using var wishlistItem = await host.Client.PostAsJsonAsync(
+            $"/api/wishlist/items?actorUserId={OtherActor}", new { name = "Wishlist omitted actor" });
+        Assert.Equal(HttpStatusCode.Created, wishlistItem.StatusCode);
+        var wishlistId = (int)Scalar(host, "SELECT Id FROM WishlistItems WHERE Name = 'Wishlist omitted actor' LIMIT 1");
+        using var wishlistBulk = await host.Client.PostAsJsonAsync(
+            "/api/wishlist/items/bulk-complete", new { ids = new[] { wishlistId } });
+        Assert.Equal(HttpStatusCode.OK, wishlistBulk.StatusCode);
+        Assert.Equal(1L, Scalar(host, $"SELECT COUNT(*) FROM WishlistItems WHERE Id = {wishlistId} AND Status = 'completed'"));
         using var undo = await host.Client.PostAsync($"/api/undo?actorUserId={OtherActor}", null);
         Assert.Equal(HttpStatusCode.OK, undo.StatusCode);
         Assert.True((await undo.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("undone").GetBoolean());

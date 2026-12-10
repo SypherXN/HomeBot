@@ -17,18 +17,60 @@ public static class BudgetAccountBalance
     internal const string NotInvestmentAccountSql =
         "lower(trim(AccountType)) <> '" + InvestmentAccountType + "'";
 
+    /// <summary>Matches SQLite <c>lower(trim(AccountType)) = 'investment'</c> (spaces trimmed, not tabs).</summary>
+    internal static bool IsInvestmentTypeSql(string? accountType) =>
+        (accountType ?? "").Trim(' ').Equals(InvestmentAccountType, StringComparison.OrdinalIgnoreCase);
+
     public static int ResolveDefaultAccountId(SqliteConnection conn) => ResolveDefaultAccountId(conn, null);
 
-    public static int ResolveDefaultAccountId(SqliteConnection conn, SqliteTransaction? tx)
+    public static int ResolveDefaultAccountId(SqliteConnection conn, SqliteTransaction? tx) =>
+        ResolveDefaultAccountId(conn, tx, overrideAccountId: null, overrideIsNonInvestment: null);
+
+    /// <summary>
+    /// Resolves the fallback account for rows with <c>AccountId IS NULL</c>, optionally overriding
+    /// <paramref name="overrideAccountId"/>'s non-investment or active state, or simulating a new
+    /// active non-investment account, to preview the default after an account write.
+    /// </summary>
+    public static int ResolveDefaultAccountId(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        int? overrideAccountId,
+        bool? overrideIsNonInvestment,
+        bool? overrideIsActive = null,
+        bool includeNewActiveNonInvestment = false)
     {
-        var cmd = conn.CreateCommand();
+        var hasTypeOverride = overrideAccountId.HasValue && overrideIsNonInvestment.HasValue;
+        var hasActiveOverride = overrideAccountId.HasValue && overrideIsActive.HasValue;
+
+        var nonInvestmentSql = hasTypeOverride
+            ? $"(CASE WHEN Id = $overrideId THEN $overrideNonInvestment ELSE ({NotInvestmentAccountSql}) END)"
+            : NotInvestmentAccountSql;
+
+        var activeSql = hasActiveOverride
+            ? "(CASE WHEN Id = $overrideId THEN $overrideActive ELSE IsActive END) = 1"
+            : "IsActive=1";
+
+        using var cmd = conn.CreateCommand();
         if (tx != null)
             cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE IsActive=1 AND {NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
+        if (hasTypeOverride || hasActiveOverride)
+            cmd.Parameters.AddWithValue("$overrideId", overrideAccountId!.Value);
+        if (hasTypeOverride)
+            cmd.Parameters.AddWithValue("$overrideNonInvestment", overrideIsNonInvestment!.Value ? 1 : 0);
+        if (hasActiveOverride)
+            cmd.Parameters.AddWithValue("$overrideActive", overrideIsActive!.Value ? 1 : 0);
+
+        cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE {activeSql} AND {nonInvestmentSql} ORDER BY Id LIMIT 1";
         var v = cmd.ExecuteScalar();
         if (v == null)
         {
-            cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE {NotInvestmentAccountSql} ORDER BY Id LIMIT 1";
+            if (includeNewActiveNonInvestment)
+            {
+                cmd.CommandText = "SELECT COALESCE(MAX(Id), 0) + 1 FROM BudgetAccounts";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            }
+
+            cmd.CommandText = $"SELECT Id FROM BudgetAccounts WHERE {nonInvestmentSql} ORDER BY Id LIMIT 1";
             v = cmd.ExecuteScalar();
         }
 
@@ -227,5 +269,80 @@ public static class BudgetAccountBalance
         cmd.Parameters.AddWithValue("$id", accountId);
         if (cmd.ExecuteNonQuery() == 0 && mustExist)
             throw new ArgumentException($"Account {accountId} does not exist.");
+    }
+
+    /// <summary>
+    /// Validates that <paramref name="row"/> can be restored onto its current target account(s),
+    /// returning a user-facing error message if incompatible, or <c>null</c> if valid.
+    /// </summary>
+    public static string? ValidateRestore(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        BudgetTransactionListItemModel row,
+        int defaultAccountId)
+    {
+        var targetAccountId = row.AccountId ?? defaultAccountId;
+        if (row.AccountIdAtDelete is int capturedAccountId && capturedAccountId != targetAccountId)
+        {
+            return row.AccountId == null
+                ? "❌ Cannot restore transaction: default account has changed since it was deleted."
+                : "❌ Cannot restore transaction: account does not match the deleted transaction.";
+        }
+
+        var target = ReadAccountKindAndCurrency(conn, tx, targetAccountId);
+        if (target == null)
+            return "❌ Cannot restore transaction: target account no longer exists.";
+
+        var type = (row.Type ?? "").Trim();
+        if (type.Equals("transfer", StringComparison.OrdinalIgnoreCase))
+        {
+            if (row.TransferToAccountId is not int toAccountId)
+                return "❌ Cannot restore transfer: destination account is missing.";
+            if (toAccountId == targetAccountId)
+                return "❌ Cannot restore transfer: source and destination accounts cannot be the same.";
+            if (ReadAccountKindAndCurrency(conn, tx, toAccountId) == null)
+                return "❌ Cannot restore transfer: destination account no longer exists.";
+
+            return null;
+        }
+
+        var isInvestment = IsInvestmentTypeSql(target.Value.AccountType);
+
+        if ((type.Equals("expense", StringComparison.OrdinalIgnoreCase) ||
+             type.Equals("income", StringComparison.OrdinalIgnoreCase) ||
+             type.Equals("reimbursement", StringComparison.OrdinalIgnoreCase)) && isInvestment)
+        {
+            return "❌ Cannot restore expense or income to an investment account.";
+        }
+
+        if (type.Equals(ValuationType, StringComparison.OrdinalIgnoreCase) && !isInvestment)
+        {
+            return "❌ Cannot restore investment valuation to a non-investment account.";
+        }
+
+        var capturedCurrency = (row.AccountCurrencyAtDelete ?? "").Trim();
+        if (capturedCurrency.Length > 0 &&
+            !string.Equals(capturedCurrency, target.Value.Currency.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return "❌ Cannot restore transaction: account currency has changed.";
+        }
+
+        return null;
+    }
+
+    internal static string? ReadAccountCurrency(SqliteConnection conn, SqliteTransaction tx, int accountId) =>
+        ReadAccountKindAndCurrency(conn, tx, accountId)?.Currency;
+
+    private static (string AccountType, string Currency)? ReadAccountKindAndCurrency(
+        SqliteConnection conn, SqliteTransaction tx, int accountId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT AccountType, Currency FROM BudgetAccounts WHERE Id=$id";
+        cmd.Parameters.AddWithValue("$id", accountId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        return (reader.GetString(0), reader.GetString(1));
     }
 }

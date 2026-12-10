@@ -51,7 +51,7 @@ public sealed class MealPlanningService
         return Convert.ToInt32(idCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
-    public bool DeleteRecipe(int id)
+    public bool DeleteRecipe(int id, ulong actor)
     {
         using var conn = _db.GetConnection();
         conn.Open();
@@ -67,7 +67,7 @@ public sealed class MealPlanningService
         }
 
         foreach (var calId in calIds)
-            _calendar.DeleteItem(calId, 0);
+            _calendar.DeleteItem(calId, actor);
 
         using var tx = conn.BeginTransaction();
         var delPlan = conn.CreateCommand();
@@ -143,7 +143,7 @@ public sealed class MealPlanningService
 
     public int? AddPlanEntryToCalendar(int planEntryId, ulong actor) => AttachCalendar(planEntryId, actor);
 
-    public bool DeletePlanEntry(int id)
+    public bool DeletePlanEntry(int id, ulong actor)
     {
         using var conn = _db.GetConnection();
         conn.Open();
@@ -152,7 +152,7 @@ public sealed class MealPlanningService
         get.Parameters.AddWithValue("$id", id);
         var calObj = get.ExecuteScalar();
         if (calObj is not null and not DBNull)
-            _calendar.DeleteItem(Convert.ToInt32(calObj, CultureInfo.InvariantCulture), 0);
+            _calendar.DeleteItem(Convert.ToInt32(calObj, CultureInfo.InvariantCulture), actor);
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "DELETE FROM MealPlanEntries WHERE Id = $id";

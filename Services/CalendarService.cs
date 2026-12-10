@@ -308,20 +308,25 @@ public class CalendarService
 
         var householdTz = GetTimezone();
         var get = conn.CreateCommand();
-        get.CommandText = "SELECT COALESCE(Timezone, ''), IFNULL(StartDateTime, ''), IFNULL(EndDateTime, '') FROM CalendarItems WHERE Id = $id";
+        get.CommandText = "SELECT COALESCE(Timezone, ''), IFNULL(StartDateTime, ''), IFNULL(EndDateTime, ''), IFNULL(ReminderOffset, '') FROM CalendarItems WHERE Id = $id";
         get.Parameters.AddWithValue("$id", id);
         var rowTzId = "";
+        var rowStart = "";
+        var rowReminder = "";
         using (var r = get.ExecuteReader())
         {
             if (!r.Read())
                 return;
             rowTzId = r.IsDBNull(0) ? "" : r.GetString(0);
+            rowStart = r.IsDBNull(1) ? "" : r.GetString(1);
+            rowReminder = r.IsDBNull(3) ? "" : r.GetString(3);
         }
 
         var mergedTzId = !string.IsNullOrWhiteSpace(timezone) ? timezone.Trim() : rowTzId;
         var eventTz = TimeZoneResolver.Resolve(string.IsNullOrWhiteSpace(mergedTzId) ? null : mergedTzId, householdTz.Id);
 
         var updates = new List<string>();
+        var rearmReminder = false;
         var cmd = conn.CreateCommand();
 
         if (!string.IsNullOrWhiteSpace(title))
@@ -333,6 +338,8 @@ public class CalendarService
         if (!string.IsNullOrWhiteSpace(start))
         {
             var norm = NormalizeCalendarInstantToUtcStorage(start.Trim(), eventTz);
+            if (!string.Equals(norm, rowStart, StringComparison.Ordinal))
+                rearmReminder = true;
             updates.Add("StartDateTime = $start");
             cmd.Parameters.AddWithValue("$start", norm);
         }
@@ -357,8 +364,11 @@ public class CalendarService
 
         if (applyReminder)
         {
+            var newReminder = reminder ?? "";
+            if (!string.Equals(newReminder, rowReminder, StringComparison.Ordinal))
+                rearmReminder = true;
             updates.Add("ReminderOffset = $reminder");
-            cmd.Parameters.AddWithValue("$reminder", reminder ?? "");
+            cmd.Parameters.AddWithValue("$reminder", newReminder);
         }
 
         if (applyRecurrence)
@@ -399,6 +409,10 @@ public class CalendarService
             updates.Add("Timezone = $tz");
             cmd.Parameters.AddWithValue("$tz", timezone.Trim());
         }
+
+        // A moved event or a new reminder time re-arms an already-sent one-off reminder.
+        if (rearmReminder)
+            updates.Add("ReminderSent = 0");
 
         if (updates.Count == 0)
             return;

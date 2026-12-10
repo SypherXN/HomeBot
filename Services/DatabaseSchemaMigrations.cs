@@ -477,6 +477,11 @@ public static class DatabaseSchemaMigrations
             SchemaMigrationRunner.TryAddColumn(conn,
                 "ALTER TABLE WebRefreshTokens ADD COLUMN TokenStamp TEXT");
         }),
+        new SchemaMigrationRunner.Migration("019_web_oauth_exchange_stamp", conn =>
+        {
+            SchemaMigrationRunner.TryAddColumn(conn,
+                "ALTER TABLE WebOAuthExchangeCodes ADD COLUMN TokenStamp TEXT");
+        }),
     };
 
     internal static void RejectDuplicateWebDiscordIdentities(SqliteConnection conn)

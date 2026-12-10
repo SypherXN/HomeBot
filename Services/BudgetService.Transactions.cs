@@ -1037,8 +1037,11 @@ public partial class BudgetService
             if (row == null)
                 return false;
 
-            json = JsonSerializer.Serialize(row);
             var defaultAccountId = BudgetAccountBalance.ResolveDefaultAccountId(conn, tx);
+            var effectiveAccountId = row.AccountId ?? defaultAccountId;
+            row.AccountIdAtDelete = effectiveAccountId;
+            row.AccountCurrencyAtDelete = BudgetAccountBalance.ReadAccountCurrency(conn, tx, effectiveAccountId);
+            json = JsonSerializer.Serialize(row);
             BudgetAccountBalance.RevertTransaction(conn, tx, row, defaultAccountId);
             DeleteShareRowsForTransaction(conn, tx, id);
 

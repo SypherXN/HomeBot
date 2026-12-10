@@ -1062,4 +1062,155 @@ public sealed class BudgetInvestmentTests : IDisposable
             Assert.True(before[i] == after[i], $"{urls[i]} changed after investment activity:\nbefore: {before[i]}\nafter:  {after[i]}");
         AssertBalanced(h.Budget, "report isolation");
     }
+
+    [Fact]
+    public void UpdateAccount_rejects_investment_or_currency_change_on_default_account_with_legacy_null_account_row()
+    {
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        var investEx = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+        Assert.Contains("investment", investEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var currencyEx = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(1, null, null, "EUR", null, null, false, Actor));
+        Assert.Contains("currency", currencyEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        Assert.True(_budget.UpdateAccount(1, "Household Renamed", null, null, null, null, false, Actor));
+        Assert.Equal("Household Renamed", Assert.Single(_budget.GetAccounts(), a => a.Id == 1).Name);
+    }
+
+    [Fact]
+    public void UpdateAccount_rejects_conversion_into_default_account_when_legacy_null_rows_exist()
+    {
+        // Account 1 is seeded as checking; convert it to investment before any transactions exist.
+        Assert.True(_budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+        var checking = _budget.CreateAccount("Checking", "checking", "USD", null, Actor);
+        Assert.Equal(checking, DefaultAccountId());
+
+        // Without legacy NULL rows, converting Account 1 back to checking succeeds.
+        Assert.True(_budget.UpdateAccount(1, null, "checking", null, null, null, false, Actor));
+        Assert.True(_budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+
+        // Once a legacy NULL-account row exists (resolved onto `checking`), converting Account 1
+        // to checking would steal the default and silently reassign the legacy row.
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        var ex = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(1, null, "checking", null, null, null, false, Actor));
+        Assert.Equal("Cannot convert an account with existing transactions to or from an investment account.", ex.Message);
+    }
+
+    [Fact]
+    public void UpdateAccount_respects_inactive_and_id1_fallback_when_converting_with_legacy_null_rows()
+    {
+        Assert.True(_budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+        var acct2 = _budget.CreateAccount("Backup Checking", "checking", "USD", null, Actor);
+        Assert.True(_budget.SetAccountActive(1, false, Actor));
+        Assert.True(_budget.SetAccountActive(acct2, false, Actor));
+        var acct3 = _budget.CreateAccount("Active Checking", "checking", "USD", null, Actor);
+
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        // Active Account 3 is default, so converting inactive Account 1 does not change default.
+        Assert.True(_budget.UpdateAccount(1, null, "checking", null, null, null, false, Actor));
+        Assert.True(_budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+
+        // With Account 3 deactivated, inactive fallback resolves to Account 2; converting Account 1
+        // would shift the inactive fallback default from 2 to 1.
+        Assert.True(_budget.SetAccountActive(acct3, false, Actor));
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+        var inactiveEx = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(1, null, "checking", null, null, null, false, Actor));
+        Assert.Equal("Cannot convert an account with existing transactions to or from an investment account.", inactiveEx.Message);
+
+        // When all accounts are investment, ResolveDefaultAccountId falls back to ID 1;
+        // converting Account 2 to checking would shift the default from 1 to 2.
+        Exec("DELETE FROM BudgetTransactions");
+        Assert.True(_budget.UpdateAccount(acct2, null, "investment", null, null, null, false, Actor));
+        Assert.True(_budget.UpdateAccount(acct3, null, "investment", null, null, null, false, Actor));
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+        var id1Ex = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(acct2, null, "checking", null, null, null, false, Actor));
+        Assert.Equal("Cannot convert an account with existing transactions to or from an investment account.", id1Ex.Message);
+    }
+
+    [Fact]
+    public void UpdateAccount_rejects_tab_padded_legacy_type_conversion_when_legacy_null_rows_exist()
+    {
+        Exec("UPDATE BudgetAccounts SET AccountType = char(9) || 'investment' || char(9) WHERE Id = 1");
+        _budget.CreateAccount("Checking", "checking", "USD", null, Actor);
+        Assert.Equal(1, DefaultAccountId());
+
+        Exec("INSERT INTO BudgetTransactions (Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES ('expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        var ex = Assert.Throws<ArgumentException>(() =>
+            _budget.UpdateAccount(1, null, "investment", null, null, null, false, Actor));
+        Assert.Equal("Cannot convert an account with existing transactions to or from an investment account.", ex.Message);
+    }
+
+    [Fact]
+    public void Default_account_changes_on_create_activate_archive_pin_legacy_null_rows()
+    {
+        var acct2 = _budget.CreateAccount("Backup Checking", "checking", "USD", null, Actor);
+        Exec("UPDATE BudgetAccounts SET CurrentBalance = -15 WHERE Id = 1");
+        Exec("INSERT INTO BudgetTransactions (Id, Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES (9101, 'expense', 15, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        // Deactivating Account 1 shifts default to acct2 and pins row 9101 to Account 1.
+        Assert.True(_budget.SetAccountActive(1, false, Actor));
+        Assert.Equal(acct2, DefaultAccountId());
+        Assert.Equal(1, ScalarInt("SELECT AccountId FROM BudgetTransactions WHERE Id = 9101"));
+        Assert.Equal(0, ScalarInt("SELECT COUNT(*) FROM BudgetTransactions WHERE AccountId IS NULL"));
+        Assert.Equal(-15, Assert.Single(_budget.GetAccounts(activeOnly: false), a => a.Id == 1).CurrentBalance);
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(activeOnly: false), a => a.Id == acct2).CurrentBalance);
+
+        // Reactivating Account 1 shifts default back to 1 and pins a new NULL row to acct2.
+        Exec("INSERT INTO BudgetTransactions (Id, Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES (9102, 'expense', 10, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+        Assert.True(_budget.SetAccountActive(1, true, Actor));
+        Assert.Equal(1, DefaultAccountId());
+        Assert.Equal(acct2, ScalarInt("SELECT AccountId FROM BudgetTransactions WHERE Id = 9102"));
+        Assert.Equal(0, ScalarInt("SELECT COUNT(*) FROM BudgetTransactions WHERE AccountId IS NULL"));
+        Assert.Equal(-15, Assert.Single(_budget.GetAccounts(activeOnly: false), a => a.Id == 1).CurrentBalance);
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(activeOnly: false), a => a.Id == acct2).CurrentBalance);
+
+        // Creating a new active checking account when all existing accounts are inactive pins NULL rows to fallback 1.
+        Assert.True(_budget.SetAccountActive(1, false, Actor));
+        Assert.True(_budget.SetAccountActive(acct2, false, Actor));
+        Assert.Equal(1, DefaultAccountId());
+        Exec("INSERT INTO BudgetTransactions (Id, Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES (9103, 'expense', 5, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+
+        var acct3 = _budget.CreateAccount("Fresh Checking", "checking", "USD", null, Actor);
+        Assert.Equal(acct3, DefaultAccountId());
+        Assert.Equal(1, ScalarInt("SELECT AccountId FROM BudgetTransactions WHERE Id = 9103"));
+        Assert.Equal(0, ScalarInt("SELECT COUNT(*) FROM BudgetTransactions WHERE AccountId IS NULL"));
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(activeOnly: false), a => a.Id == acct3).CurrentBalance);
+
+        // Pinning rewrites ids only; no row may end up orphaned.
+        Assert.Empty(_budget.ReconcileAccountBalances().OrphanedTransactionIds);
+    }
+
+    private int DefaultAccountId()
+    {
+        using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
+        conn.Open();
+        return BudgetAccountBalance.ResolveDefaultAccountId(conn);
+    }
+
+    private int ScalarInt(string sql)
+    {
+        using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
 }

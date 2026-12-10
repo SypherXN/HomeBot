@@ -58,7 +58,8 @@ flowchart TB
 | `ConfigureServices()` | Builds `IServiceProvider` via `AddHomeBotDataServices()` + `ReminderService` |
 | Discord enabled | Creates `DiscordSocketClient`, `InteractionService`, assigns socket to `DiscordSocketHolder` |
 | `StartApiAsync()` | If `HOMEBOT_API_ENABLED=true`, builds `WebApplication`, calls `HomeBotApiHost.Configure`, runs Kestrel |
-| `OnReady` (Discord) | Registers slash modules to guild, starts `ReminderService` and `BudgetNotificationService` loops |
+| Workers (Discord enabled) | Starts `ReminderService` and `BudgetNotificationService` in `RunAsync` **before** `LoginAsync`/Ready; loops self-gate Discord sends on `ConnectionState.Connected` |
+| `OnReady` (Discord) | Loads interaction modules once, then registers slash commands to guild; a failure retries on the next Ready |
 
 **Registration hub:** `Composition/HomeBotDataServices.cs` — all singleton domain and infra services:
 
@@ -275,7 +276,7 @@ Split across files for maintainability:
 
 ## Background workers
 
-Started from `Program.OnReady` (fire-and-forget `Task`s).
+Started from `Program.RunAsync` (fire-and-forget `Task`s) as soon as Discord is enabled, before the gateway is Ready. Workers that post to Discord gate sends on `ConnectionState.Connected` (`DiscordGatewayGate`) and skip the tick rather than mark work as delivered into a dead socket.
 
 ### `ReminderService`
 
@@ -287,7 +288,7 @@ Started from `Program.OnReady` (fire-and-forget `Task`s).
 
 ### `BudgetNotificationService`
 
-- Loop every **6 hours**
+- Loop every **6 hours** (every **minute** while the gateway is disconnected, so a deferred tick is not delayed past its window)
 - Calls `BudgetService.ProcessDueRecurring()`
 - Sends debounced alerts from `CollectPendingNotifications()` — Discord channel and/or **Web Push** per **`NotificationPreferencesService`**
 - **Weekly digest** when `IsDigestDueNow()` matches `HOMEBOT_BUDGET_DIGEST_DAY` / `HOMEBOT_BUDGET_DIGEST_UTC_HOUR`

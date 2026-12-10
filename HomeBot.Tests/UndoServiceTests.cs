@@ -156,6 +156,223 @@ public sealed class UndoServiceTests : IDisposable
     }
 
     [Fact]
+    public void Undo_rejects_deleted_expense_after_account_becomes_investment_and_keeps_history_for_retry()
+    {
+        var account = _budget.CreateAccount("Checking", "checking", "USD", null, Actor);
+        var txId = _budget.CreateTransaction(
+            "expense", "25", null, Actor, "2026-03-01",
+            null, null, null, account, false, "USD", 1, null, null, Actor);
+        _budget.DeleteTransaction(txId, Actor);
+
+        Assert.True(_budget.UpdateAccount(account, null, "investment", null, null, null, false, Actor));
+
+        var rejected = _undo.ApplyLastUndo(Actor);
+        Assert.False(rejected.IsSuccess);
+        Assert.False(rejected.IsNothingToUndo);
+        Assert.Null(_budget.GetTransactionById(txId));
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+        Assert.NotNull(_undo.GetLastAction(Actor));
+
+        Assert.True(_budget.UpdateAccount(account, null, "checking", null, null, null, false, Actor));
+
+        var retried = _undo.ApplyLastUndo(Actor);
+        Assert.True(retried.IsSuccess);
+        Assert.NotNull(_budget.GetTransactionById(txId));
+        Assert.Equal(-25, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+    }
+
+    [Fact]
+    public void Undo_rejects_deleted_expense_after_account_currency_changes()
+    {
+        var account = _budget.CreateAccount("Checking", "checking", "USD", null, Actor);
+        var txId = _budget.CreateTransaction(
+            "expense", "25", null, Actor, "2026-03-01",
+            null, null, null, account, false, "USD", 1, null, null, Actor);
+        _budget.DeleteTransaction(txId, Actor);
+        var logId = LatestLogId();
+
+        Assert.True(_budget.UpdateAccount(account, null, null, "EUR", null, null, false, Actor));
+
+        var rejected = _undo.ApplyLastUndo(Actor);
+        Assert.False(rejected.IsSuccess);
+        Assert.False(rejected.IsNothingToUndo);
+        Assert.Equal("❌ Cannot restore transaction: account currency has changed.", rejected.Message);
+        Assert.Null(_budget.GetTransactionById(txId));
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+        var retained = _undo.GetLastAction(Actor);
+        Assert.NotNull(retained);
+        Assert.Equal(("delete", "budget", txId), (retained.Value.actionType, retained.Value.entityType, retained.Value.entityId));
+        Assert.Equal(logId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {logId}"));
+    }
+
+    [Fact]
+    public void Undo_allows_deleted_foreign_currency_expense_when_account_currency_is_unchanged()
+    {
+        var account = _budget.CreateAccount("Checking", "checking", "USD", null, Actor);
+        var txId = _budget.CreateTransaction(
+            "expense", "25", null, Actor, "2026-03-01",
+            null, null, null, account, false, "EUR", 1.1, null, null, Actor);
+        Assert.Equal(-25, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+
+        _budget.DeleteTransaction(txId, Actor);
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+
+        var result = _undo.ApplyLastUndo(Actor);
+        Assert.True(result.IsSuccess);
+        var restored = _budget.GetTransactionById(txId);
+        Assert.NotNull(restored);
+        Assert.Equal("EUR", restored!.Currency);
+        Assert.Equal(-25, Assert.Single(_budget.GetAccounts(), a => a.Id == account).CurrentBalance);
+    }
+
+    [Fact]
+    public void Undo_rejects_legacy_null_account_expense_when_default_account_changes_currency()
+    {
+        Exec("INSERT INTO BudgetTransactions (Id, Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES (8101, 'expense', 30, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+        Assert.True(_budget.DeleteTransaction(8101, Actor));
+        var logId = LatestLogId();
+
+        Assert.True(_budget.UpdateAccount(1, null, null, "EUR", null, null, false, Actor));
+
+        var rejected = _undo.ApplyLastUndo(Actor);
+        Assert.False(rejected.IsSuccess);
+        Assert.Equal("❌ Cannot restore transaction: account currency has changed.", rejected.Message);
+        Assert.Null(_budget.GetTransactionById(8101));
+        Assert.Equal(logId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {logId}"));
+    }
+
+    [Fact]
+    public void Undo_rejects_null_account_expense_after_default_moves_to_another_usd_account()
+    {
+        Exec("INSERT INTO BudgetTransactions (Id, Type, Amount, SpentByUserId, AccountId, TransactionDate, Currency, ExchangeRateToHome) " +
+             $"VALUES (8102, 'expense', 30, {Actor}, NULL, '2026-03-01', 'USD', 1)");
+        Assert.True(_budget.DeleteTransaction(8102, Actor));
+        var logId = LatestLogId();
+
+        var acct2 = _budget.CreateAccount("Second USD Checking", "checking", "USD", null, Actor);
+        Assert.True(_budget.SetAccountActive(1, false, Actor));
+
+        var rejected = _undo.ApplyLastUndo(Actor);
+        Assert.False(rejected.IsSuccess);
+        Assert.Equal("❌ Cannot restore transaction: default account has changed since it was deleted.", rejected.Message);
+        Assert.Null(_budget.GetTransactionById(8102));
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(), a => a.Id == acct2).CurrentBalance);
+        Assert.Equal(logId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {logId}"));
+    }
+
+    [Fact]
+    public void Undo_restores_explicit_account_expense_and_cross_currency_transfer_when_unchanged()
+    {
+        var usd = _budget.CreateAccount("USD Checking", "checking", "USD", null, Actor);
+        var eur = _budget.CreateAccount("EUR Checking", "checking", "EUR", null, Actor);
+
+        var expenseId = _budget.CreateTransaction(
+            "expense", "20", null, Actor, "2026-03-01",
+            null, null, null, usd, false, "USD", 1, null, null, Actor);
+        Assert.True(_budget.DeleteTransaction(expenseId, Actor));
+        Assert.True(_undo.ApplyLastUndo(Actor).IsSuccess);
+        Assert.NotNull(_budget.GetTransactionById(expenseId));
+        Assert.Equal(-20, Assert.Single(_budget.GetAccounts(), a => a.Id == usd).CurrentBalance);
+
+        var transferId = _budget.CreateTransfer("100", usd, eur, "2026-03-01", null, Actor, toAmountInput: "92");
+        Assert.Equal(-120, Assert.Single(_budget.GetAccounts(), a => a.Id == usd).CurrentBalance);
+        Assert.Equal(92, Assert.Single(_budget.GetAccounts(), a => a.Id == eur).CurrentBalance);
+
+        Assert.True(_budget.DeleteTransaction(transferId, Actor));
+        Assert.Equal(-20, Assert.Single(_budget.GetAccounts(), a => a.Id == usd).CurrentBalance);
+        Assert.Equal(0, Assert.Single(_budget.GetAccounts(), a => a.Id == eur).CurrentBalance);
+
+        Assert.True(_undo.ApplyLastUndo(Actor).IsSuccess);
+        var restoredTransfer = _budget.GetTransactionById(transferId);
+        Assert.NotNull(restoredTransfer);
+        Assert.Equal(92, restoredTransfer!.TransferToAmount);
+        Assert.Equal(-120, Assert.Single(_budget.GetAccounts(), a => a.Id == usd).CurrentBalance);
+        Assert.Equal(92, Assert.Single(_budget.GetAccounts(), a => a.Id == eur).CurrentBalance);
+    }
+
+    [Fact]
+    public void Undo_rejects_deleted_valuation_after_account_leaves_investment()
+    {
+        var invest = _budget.CreateAccount("Brokerage", "investment", "USD", null, Actor);
+        var txId = _budget.SetInvestmentValue(invest, "100", "2026-03-01", Actor).Id;
+        Assert.True(_budget.DeleteTransaction(txId, Actor));
+        var logId = LatestLogId();
+
+        Assert.True(_budget.UpdateAccount(invest, null, "checking", null, null, null, false, Actor));
+
+        var rejected = _undo.ApplyLastUndo(Actor);
+        Assert.False(rejected.IsSuccess);
+        Assert.Equal("❌ Cannot restore investment valuation to a non-investment account.", rejected.Message);
+        Assert.Null(_budget.GetTransactionById(txId));
+        Assert.Equal(logId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {logId}"));
+    }
+
+    [Fact]
+    public void Undo_rejects_deleted_transfer_with_missing_or_identical_endpoints()
+    {
+        var acct2 = _budget.CreateAccount("Savings", "checking", "USD", null, Actor);
+
+        // Missing destination account on restore
+        var txId = _budget.CreateTransfer("40", 1, acct2, "2026-03-01", null, Actor);
+        Assert.True(_budget.DeleteTransaction(txId, Actor));
+        Exec($"DELETE FROM BudgetAccounts WHERE Id = {acct2}");
+
+        var missingDest = _undo.ApplyLastUndo(Actor);
+        Assert.False(missingDest.IsSuccess);
+        Assert.Equal("❌ Cannot restore transfer: destination account no longer exists.", missingDest.Message);
+        Assert.Null(_budget.GetTransactionById(txId));
+
+        // NULL destination account on restore
+        _undo.LogAction(Actor, "delete", "budget", 8201, System.Text.Json.JsonSerializer.Serialize(new BudgetTransactionListItemModel
+        {
+            Id = 8201,
+            Type = "transfer",
+            Amount = 25,
+            SpentByUserId = Actor,
+            AccountId = 1,
+            TransferToAccountId = null,
+            TransactionDate = "2026-03-01",
+            Currency = "USD",
+            ExchangeRateToHome = 1
+        }));
+        var nullDestLogId = LatestLogId();
+        var nullDest = _undo.ApplyLastUndo(Actor);
+        Assert.False(nullDest.IsSuccess);
+        Assert.Equal("❌ Cannot restore transfer: destination account is missing.", nullDest.Message);
+        Assert.Equal(nullDestLogId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {nullDestLogId}"));
+
+        // Legacy NULL-account transfer (without AccountIdAtDelete) becomes a self-transfer after default account changes
+        var acct3 = _budget.CreateAccount("Backup", "checking", "USD", null, Actor);
+        _undo.LogAction(Actor, "delete", "budget", 8202, System.Text.Json.JsonSerializer.Serialize(new BudgetTransactionListItemModel
+        {
+            Id = 8202,
+            Type = "transfer",
+            Amount = 50,
+            SpentByUserId = Actor,
+            AccountId = null,
+            TransferToAccountId = acct3,
+            TransactionDate = "2026-03-01",
+            Currency = "USD",
+            ExchangeRateToHome = 1
+        }));
+        var logId = LatestLogId();
+
+        Assert.True(_budget.SetAccountActive(1, false, Actor));
+        var selfTransfer = _undo.ApplyLastUndo(Actor);
+        Assert.False(selfTransfer.IsSuccess);
+        Assert.Equal("❌ Cannot restore transfer: source and destination accounts cannot be the same.", selfTransfer.Message);
+        Assert.Null(_budget.GetTransactionById(8202));
+        Assert.Equal(logId, LatestLogId());
+        Assert.Equal(1, Count($"SELECT COUNT(*) FROM ActionLog WHERE Id = {logId}"));
+    }
+
+    [Fact]
     public void Undo_reports_busy_when_another_writer_holds_the_lock()
     {
         // The connection-string constructor is the supported way to bound the lock wait; the

@@ -138,33 +138,89 @@ public sealed class DiscordOAuthTests : IDisposable
     }
 
     [Fact]
-    public void Exchange_code_can_be_consumed_by_exactly_one_caller()
+    public void Callback_exchange_signs_in_and_can_only_be_consumed_once()
     {
         Assert.Null(WebAuth().TryInsertWebUser("alice", "password1x", "100001"));
-        InsertExchange("one-shot", "alice", "100001", DateTimeOffset.UtcNow.AddMinutes(2));
+        var code = CallbackExchangeCode("100001");
 
         var oauth = OAuth();
-        Assert.Null(oauth.TryConsumeExchange("one-shot", out var tokens));
+        Assert.Null(oauth.TryConsumeExchange(code, out var tokens));
         Assert.NotNull(tokens);
         Assert.Equal("alice", tokens!.Username);
+        Assert.True(WebAuth().TryValidateAccessToken(tokens.AccessToken, JwtSecret, out var actor));
+        Assert.Equal(100001UL, actor);
+        Assert.NotEmpty(tokens.RefreshToken);
+        Assert.Equal(1L, CountRows("SELECT COUNT(*) FROM WebRefreshTokens"));
 
-        var loser = oauth.TryConsumeExchange("one-shot", out var second);
+        var loser = oauth.TryConsumeExchange(code, out var second);
         AssertApiError(loser, StatusCodes.Status400BadRequest, "oauth_code_invalid");
         Assert.Null(second);
+    }
+
+    [Fact]
+    public void Pending_exchange_cannot_sign_in_after_a_password_reset()
+    {
+        Assert.Null(WebAuth().TryInsertWebUser("alice", "password1x", "100001"));
+        var code = CallbackExchangeCode("100001");
+        Assert.Null(WebAuth().TryResetPassword("alice", "password2x"));
+
+        AssertRejectedExchange(code);
+    }
+
+    [Fact]
+    public void Pending_exchange_cannot_sign_in_after_a_session_generation_bump()
+    {
+        Assert.Null(WebAuth().TryInsertWebUser("alice", "password1x", "100001"));
+        var code = CallbackExchangeCode("100001");
+
+        // Logout bumps TokenVersion; that is the generation the exchange was bound to.
+        using (var conn = _services.GetRequiredService<DatabaseService>().GetConnection())
+        {
+            conn.Open();
+            using var bump = conn.CreateCommand();
+            bump.CommandText = "UPDATE WebUsers SET TokenVersion = TokenVersion + 1 WHERE Username = 'alice'";
+            Assert.Equal(1, bump.ExecuteNonQuery());
+        }
+
+        AssertRejectedExchange(code);
+    }
+
+    [Fact]
+    public void Fresh_exchange_after_a_password_reset_still_signs_in()
+    {
+        Assert.Null(WebAuth().TryInsertWebUser("alice", "password1x", "100001"));
+        Assert.Null(WebAuth().TryResetPassword("alice", "password2x"));
+
+        var code = CallbackExchangeCode("100001");
+        var err = OAuth().TryConsumeExchange(code, out var tokens);
+        Assert.Null(err);
+        Assert.NotNull(tokens);
+        Assert.Equal("alice", tokens!.Username);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void Exchange_without_a_stamp_cannot_sign_in(string? tokenStamp)
+    {
+        Assert.Null(WebAuth().TryInsertWebUser("alice", "password1x", "100001"));
+        InsertExchange("unstamped", "alice", "100001", DateTimeOffset.UtcNow.AddMinutes(2), tokenStamp);
+
+        AssertRejectedExchange("unstamped");
     }
 
     [Fact]
     public async Task Concurrent_exchange_code_consume_has_exactly_one_winner()
     {
         Assert.Null(WebAuth().TryInsertWebUser("bob", "password1x", "100002"));
-        InsertExchange("race", "bob", "100002", DateTimeOffset.UtcNow.AddMinutes(2));
+        var code = CallbackExchangeCode("100002");
 
         var oauth = OAuth();
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
         {
             await start.Task;
-            var err = oauth.TryConsumeExchange("race", out var tokens);
+            var err = oauth.TryConsumeExchange(code, out var tokens);
             return (err, tokens);
         })).ToArray();
         start.SetResult();
@@ -175,7 +231,7 @@ public sealed class DiscordOAuthTests : IDisposable
         Assert.Equal(7, results.Count(r => r.err is not null && r.tokens is null));
         foreach (var loser in results.Where(r => r.err is not null))
             AssertApiError(loser.err, StatusCodes.Status400BadRequest, "oauth_code_invalid");
-        Assert.Equal(0L, CountExchanges("race"));
+        Assert.Equal(0L, CountExchanges(code));
     }
 
     [Fact]
@@ -225,28 +281,52 @@ public sealed class DiscordOAuthTests : IDisposable
 
     private WebAuthService WebAuth() => _services.GetRequiredService<WebAuthService>();
 
-    private void InsertExchange(string code, string username, string discordUserId, DateTimeOffset expiresAt)
+    private string CallbackExchangeCode(string discordUserId)
+    {
+        // Run the callback's account and storage logic without contacting Discord.
+        var (_, location) = RedirectOf(OAuth().CompleteCallback(discordUserId, "https://homebot.test"));
+        var code = QueryHelpers.ParseQuery(new Uri(location).Query)["oauth_code"].ToString();
+        Assert.NotEmpty(code);
+        return code;
+    }
+
+    private void AssertRejectedExchange(string code)
+    {
+        var err = OAuth().TryConsumeExchange(code, out var tokens);
+        AssertApiError(err, StatusCodes.Status400BadRequest, "oauth_account_invalid");
+        Assert.Null(tokens);
+        Assert.Equal(0L, CountExchanges(code));
+        Assert.Equal(0L, CountRows("SELECT COUNT(*) FROM WebRefreshTokens"));
+    }
+
+    private void InsertExchange(
+        string code, string username, string discordUserId, DateTimeOffset expiresAt, string? tokenStamp = null)
     {
         using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            INSERT INTO WebOAuthExchangeCodes (Code, Username, DiscordUserId, ExpiresAt)
-            VALUES ($c, $u, $d, $e)";
+            INSERT INTO WebOAuthExchangeCodes (Code, Username, DiscordUserId, ExpiresAt, TokenStamp)
+            VALUES ($c, $u, $d, $e, $stamp)";
         cmd.Parameters.AddWithValue("$c", code);
         cmd.Parameters.AddWithValue("$u", username);
         cmd.Parameters.AddWithValue("$d", discordUserId);
         cmd.Parameters.AddWithValue("$e", expiresAt.ToString("o", CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("$stamp", (object?)tokenStamp ?? DBNull.Value);
         cmd.ExecuteNonQuery();
     }
 
-    private long CountExchanges(string code)
+    private long CountExchanges(string code) =>
+        CountRows("SELECT COUNT(*) FROM WebOAuthExchangeCodes WHERE Code = $c", code);
+
+    private long CountRows(string sql, string? code = null)
     {
         using var conn = _services.GetRequiredService<DatabaseService>().GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM WebOAuthExchangeCodes WHERE Code = $c";
-        cmd.Parameters.AddWithValue("$c", code);
+        cmd.CommandText = sql;
+        if (code is not null)
+            cmd.Parameters.AddWithValue("$c", code);
         return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 

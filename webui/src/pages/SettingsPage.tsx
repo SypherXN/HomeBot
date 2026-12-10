@@ -209,19 +209,29 @@ export default function SettingsPage() {
           onChange={setActorUserId}
           label="actorUserId"
           actorId={actorUserId}
+          disabled={Boolean(webUsername)}
         />
-        <p className="max-w-2xl text-sm leading-relaxed text-slate-400">
-          <strong className="text-slate-300">When required:</strong> buy &amp; wishlist add, item complete/delete, money
-          &amp; calendar delete, undo — the API sends <code className="text-slate-300">actorUserId</code> (non-zero
-          digits). <strong className="text-slate-300">Not required</strong> for money or calendar creates, money/calendar
-          PATCH, buy PUT, or clearing completed lists. Use digits only (snowflakes within JavaScript safe integer range in
-          this UI).
-        </p>
-        <p className="max-w-2xl text-xs text-slate-500">
-          The server roster requires the bot process to have Discord enabled, a valid{" "}
-          <code className="text-slate-400">DISCORD_GUILD_ID</code>, and the gateway connected. API-only mode cannot load
-          members.
-        </p>
+        {webUsername ? (
+          <p className="max-w-2xl text-sm leading-relaxed text-slate-400">
+            When an action needs your Discord ID, it comes from your signed-in account and can’t be edited here.
+            Sign out to return to static-token mode, where you can edit this ID.
+          </p>
+        ) : (
+          <>
+            <p className="max-w-2xl text-sm leading-relaxed text-slate-400">
+              <strong className="text-slate-300">When required:</strong> buy &amp; wishlist add, item complete/delete, money
+              &amp; calendar delete, undo — the API sends <code className="text-slate-300">actorUserId</code> (non-zero
+              digits). <strong className="text-slate-300">Not required</strong> for money or calendar creates, money/calendar
+              PATCH, buy PUT, or clearing completed lists. Use digits only (snowflakes within JavaScript safe integer range in
+              this UI).
+            </p>
+            <p className="max-w-2xl text-xs text-slate-500">
+              The server roster requires the bot process to have Discord enabled, a valid{" "}
+              <code className="text-slate-400">DISCORD_GUILD_ID</code>, and the gateway connected. API-only mode cannot load
+              members.
+            </p>
+          </>
+        )}
       </div>
     </div>
   );

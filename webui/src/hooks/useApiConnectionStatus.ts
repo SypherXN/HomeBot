@@ -28,6 +28,9 @@ function looksLikeNetworkFailure(message: string): boolean {
 
 const STALE_PROBE_MS = 15_000;
 
+/** Skip redundant background re-probes while the last probe just succeeded; forced refresh always probes. */
+const HEALTHY_PROBE_MIN_INTERVAL_MS = 30_000;
+
 /**
  * Polls public health/meta and, when a bearer token is set, probes an authenticated catalog read.
  */
@@ -38,14 +41,28 @@ export function useApiConnectionStatus(token: string) {
   const inFlightRef = useRef(false);
   const inFlightStartedAtRef = useRef(0);
   const seqRef = useRef(0);
+  const phaseRef = useRef<ApiConnectionStatus["phase"]>("checking");
+  const lastProbeAtRef = useRef(0);
 
   useEffect(() => subscribeApiBaseUrl(() => setApiBase(getApiBaseUrl())), []);
+
+  const updateStatus = useCallback((next: ApiConnectionStatus) => {
+    phaseRef.current = next.phase;
+    setStatus(next);
+  }, []);
 
   const run = useCallback(async (force = false) => {
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       seqRef.current += 1;
       inFlightRef.current = false;
-      setStatus({ phase: "offline" });
+      updateStatus({ phase: "offline" });
+      return;
+    }
+    if (
+      !force &&
+      phaseRef.current === "up" &&
+      Date.now() - lastProbeAtRef.current < HEALTHY_PROBE_MIN_INTERVAL_MS
+    ) {
       return;
     }
     if (!force && inFlightRef.current && Date.now() - inFlightStartedAtRef.current < STALE_PROBE_MS) {
@@ -54,7 +71,8 @@ export function useApiConnectionStatus(token: string) {
     inFlightRef.current = true;
     inFlightStartedAtRef.current = Date.now();
     const seq = ++seqRef.current;
-    setStatus({ phase: "checking" });
+    // Keep the last known status visible during a background refresh; only flash "checking" when we were not up.
+    if (phaseRef.current !== "up") updateStatus({ phase: "checking" });
     try {
       try {
         await getHealth();
@@ -85,45 +103,47 @@ export function useApiConnectionStatus(token: string) {
         const tip = looksLikeNetworkFailure(detail)
           ? "\n\nTip: Check Settings → API server URL, LAN/firewall, and that HomeBot is running (e.g. port 5050)."
           : "";
-        setStatus({ phase: "down", detail: detail + tip });
+        updateStatus({ phase: "down", detail: detail + tip });
         return;
       }
       if (!tok) {
-        setStatus({ phase: "up", auth: "none" });
+        updateStatus({ phase: "up", auth: "none" });
         return;
       }
       try {
         await getBuyTagCatalog(tok);
         if (seq !== seqRef.current) return;
-        setStatus({ phase: "up", auth: "ok" });
+        updateStatus({ phase: "up", auth: "ok" });
       } catch {
         if (seq !== seqRef.current) return;
-        setStatus({ phase: "up", auth: "bad" });
+        updateStatus({ phase: "up", auth: "bad" });
       }
     } finally {
       if (seq === seqRef.current) {
         inFlightRef.current = false;
+        lastProbeAtRef.current = Date.now();
       }
     }
-  }, [tok, apiBase]);
+  }, [tok, apiBase, updateStatus]);
 
   useEffect(() => {
     void run(true);
     const id = window.setInterval(() => void run(false), 45_000);
 
-    const onFocus = () => void run(true);
+    const onFocus = () => void run(false);
 
     /** Mobile browsers often restore the tab without firing `window` focus; visibility is reliable. */
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void run(true);
+      if (document.visibilityState === "visible") void run(false);
     };
 
-    const onOnline = () => void run(true);
+    // When offline, phase is not "up", so the freshness window does not block this probe.
+    const onOnline = () => void run(false);
 
     const onOffline = () => {
       seqRef.current += 1;
       inFlightRef.current = false;
-      setStatus({ phase: "offline" });
+      updateStatus({ phase: "offline" });
     };
 
     window.addEventListener("focus", onFocus);

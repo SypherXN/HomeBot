@@ -19,15 +19,16 @@ class Program
     private IServiceProvider _services = null!;
 
     /// <summary>
-    /// 0 until one-time Ready setup is in progress; Ready fires again on every gateway
-    /// reconnect, and repeating setup would duplicate slash modules and background workers.
-    /// Reset to 0 when setup throws so the next Ready can retry.
+    /// 0 until one-time Ready setup (module load + command registration) is in progress;
+    /// Ready fires again on every gateway reconnect, and repeating setup would duplicate
+    /// slash modules. Reset to 0 when setup throws so the next Ready can retry.
     /// </summary>
     private int _readyInitialized;
 
     /// <summary>
-    /// 0 until modules are loaded. Never reset: <c>AddModulesAsync</c> throws when a module
-    /// is already loaded, and a partially loaded assembly cannot be repaired by retrying.
+    /// 0 until modules are loaded or being loaded. Claimed atomically before
+    /// <c>AddModulesAsync</c> and released if the load throws, so concurrent entry is
+    /// impossible but a failed load is retried on the next Ready instead of being skipped.
     /// </summary>
     private int _modulesInitialized;
 
@@ -70,6 +71,15 @@ class Program
             await apiTask;
             return;
         }
+
+        // Notification workers start here, once, whenever Discord is enabled: they must keep
+        // running even if the gateway never becomes Ready or command registration keeps
+        // failing. Both loops gate Discord sends on ConnectionState.Connected and skip the
+        // tick instead of sending into a dead socket.
+        var reminderService = _services.GetRequiredService<ReminderService>();
+        var budgetAlerts = _services.GetRequiredService<BudgetNotificationService>();
+        _ = reminderService.StartAsync(); // fire and forget
+        _ = budgetAlerts.StartAsync(); // fire and forget
 
         _client.Ready += OnReady;
         _client.InteractionCreated += HandleInteraction;
@@ -135,29 +145,35 @@ class Program
 
         try
         {
-            if (Interlocked.Exchange(ref _modulesInitialized, 1) == 0)
-                await _interactions.AddModulesAsync(typeof(Program).Assembly, _services);
-
-            // Resolve both singletons before anything is started so a resolution failure
-            // cannot leave only one worker running.
-            using var scope = _services.CreateScope();
-            var reminderService = scope.ServiceProvider.GetRequiredService<ReminderService>();
-            var budgetAlerts = scope.ServiceProvider.GetRequiredService<BudgetNotificationService>();
+            // Claim the module-load slot atomically so concurrent entry is impossible, and
+            // give it back if the load throws so the next Ready retries registration instead
+            // of running a bot with no slash commands.
+            if (Interlocked.CompareExchange(ref _modulesInitialized, 1, 0) == 0)
+            {
+                try
+                {
+                    await _interactions.AddModulesAsync(typeof(Program).Assembly, _services);
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _modulesInitialized, 0);
+                    throw;
+                }
+            }
 
             // Guild-only registration keeps slash command updates instant while developing.
-            // Registration runs first: if it throws, no workers have started yet, so the
-            // reset below can retry on the next Ready without duplicating polling loops.
+            // Notification workers already run (started in RunAsync), so a failure here only
+            // retries command registration on the next Ready; it cannot duplicate workers.
             var guildId = GetGuildId();
             await _interactions.RegisterCommandsToGuildAsync(guildId);
-
-            _ = reminderService.StartAsync(); // fire and forget
-            _ = budgetAlerts.StartAsync(); // fire and forget
         }
         catch (Exception ex)
         {
+            // Log and return rather than rethrow: resetting the flag is enough for the next
+            // Ready to retry, and an unhandled throw here can escalate into a reconnect loop
+            // that re-runs module discovery each time.
             Console.Error.WriteLine($"❌ HomeBot Ready setup failed (will retry on next reconnect): {ex}");
             Interlocked.Exchange(ref _readyInitialized, 0);
-            throw;
         }
     }
 

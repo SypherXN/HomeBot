@@ -28,9 +28,12 @@ public static class MealPlanningApiRegistration
             return Results.Created($"/api/meals/recipes/{id}", new { ok = true, id });
         });
 
-        w.MapDelete("/recipes/{id:int}", (int id) =>
+        w.MapDelete("/recipes/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!root.GetRequiredService<MealPlanningService>().DeleteRecipe(id))
+            // Best-effort actor for undo attribution; unresolved/mismatched falls back to 0 so the delete still succeeds.
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out _))
+                actor = 0;
+            if (!root.GetRequiredService<MealPlanningService>().DeleteRecipe(id, actor))
                 return ApiResults.NotFound("Recipe not found.");
             return Results.Ok(new { ok = true });
         });
@@ -47,9 +50,11 @@ public static class MealPlanningApiRegistration
             return Results.Created($"/api/meals/plan/{id}", new { ok = true, id });
         });
 
-        w.MapDelete("/plan/{id:int}", (int id) =>
+        w.MapDelete("/plan/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!root.GetRequiredService<MealPlanningService>().DeletePlanEntry(id))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out _))
+                actor = 0;
+            if (!root.GetRequiredService<MealPlanningService>().DeletePlanEntry(id, actor))
                 return ApiResults.NotFound("Plan entry not found.");
             return Results.Ok(new { ok = true });
         });

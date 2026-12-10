@@ -8,12 +8,8 @@ import {
   type BudgetTaxSummaryLine,
   type BudgetTrendPoint,
 } from "../../api";
-import { sumMoney } from "../../lib/budgetMoney";
+import { formatMoney, formatMonthLong, formatSignedMoney, sumMoney } from "../../lib/budgetMoney";
 import { titleCase } from "../../lib/titleCase";
-
-function formatMoney(n: number): string {
-  return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
 
 type Props = {
   token: string;
@@ -39,8 +35,10 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
     try {
       const now = new Date();
       const currentYear = now.getFullYear();
-      const monthsBack =
-        year < currentYear ? Math.max(12, (currentYear - year) * 12 + (now.getMonth() + 1) + 1) : 12;
+      const monthsBack = Math.min(
+        36,
+        year < currentYear ? Math.max(12, (currentYear - year) * 12 + (now.getMonth() + 1) + 1) : 12
+      );
       const months = Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`);
       const [tax, g, tr, ...summaries] = await Promise.all([
         getBudgetTaxSummary(token, year),
@@ -108,10 +106,16 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
   }
   const trendMonths = [...trendByMonth.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
+  const currentYear = new Date().getFullYear();
+  const isCurrentYear = year === currentYear;
+  const isFutureYear = year > currentYear;
+
   return (
     <section className="hb-card p-4">
       <h2 className="mb-1 text-lg font-medium text-white">Annual snapshot — {year}</h2>
-      <p className="mb-4 text-xs text-slate-500">Year-to-date totals, tax-tagged spending, savings goals, and monthly spend trend.</p>
+      <p className="mb-4 text-xs text-slate-500">
+        {isCurrentYear ? "Year-to-date" : "Year"} totals, tax-tagged spending, savings goals, and monthly spend trend.
+      </p>
 
       {loading && <p className="text-sm text-slate-500">Loading…</p>}
       {error && <p className="text-sm text-red-300">{error}</p>}
@@ -125,18 +129,21 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
         <div className="space-y-4">
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-              <div className="text-xs text-slate-400">YTD income</div>
+              <div className="text-xs text-slate-400">{isCurrentYear ? "YTD income" : "Year totals income"}</div>
               <div className="text-lg font-semibold text-emerald-400">${formatMoney(ytdIncome)}</div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-              <div className="text-xs text-slate-400">YTD expenses</div>
+              <div className="text-xs text-slate-400">{isCurrentYear ? "YTD expenses" : "Year totals expenses"}</div>
               <div className="text-lg font-semibold text-amber-300">${formatMoney(ytdExpenses)}</div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-              <div className="text-xs text-slate-400">YTD net</div>
-              <div className="text-lg font-semibold text-white">${formatMoney(ytdIncome - ytdExpenses)}</div>
+              <div className="text-xs text-slate-400">{isCurrentYear ? "YTD net" : "Year totals net"}</div>
+              <div className="text-lg font-semibold text-white">{formatSignedMoney(ytdIncome - ytdExpenses)}</div>
             </div>
           </div>
+          {isFutureYear && ytdIncome === 0 && ytdExpenses === 0 && (
+            <p className="text-xs text-slate-500">{year} is in the future; no activity recorded yet.</p>
+          )}
 
           <div className="grid gap-4 lg:grid-cols-2">
             <div>
@@ -184,18 +191,20 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
             </div>
           </div>
 
-          {trendMonths.length > 0 && (
-            <div>
-              <h3 className="mb-2 text-sm font-medium text-slate-300">Monthly spending (all categories)</h3>
+          <div>
+            <h3 className="mb-2 text-sm font-medium text-slate-300">Monthly spending (all categories)</h3>
+            {trendMonths.length > 0 ? (
               <ul className="flex flex-wrap gap-2 text-xs">
                 {trendMonths.map(([m, total]) => (
                   <li key={m} className="rounded bg-slate-800 px-2 py-1 text-slate-300">
-                    {m}: ${formatMoney(total)}
+                    {formatMonthLong(m)}: ${formatMoney(total)}
                   </li>
                 ))}
               </ul>
-            </div>
-          )}
+            ) : (
+              <p className="text-sm text-slate-500">Monthly trend is only available for the last 36 months.</p>
+            )}
+          </div>
         </div>
       )}
     </section>

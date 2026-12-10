@@ -1,3 +1,5 @@
+using Discord.WebSocket;
+
 /// <summary>
 /// Sends debounced budget alerts and a weekly digest to Discord (DM + optional channel).
 /// </summary>
@@ -7,28 +9,41 @@ public class BudgetNotificationService
     private readonly NotificationPreferencesService _prefs;
     private readonly IDiscordChannelNotifier _notifier;
     private readonly WebPushService _push;
+    private readonly DiscordSocketHolder _holder;
 
     public BudgetNotificationService(
         BudgetService budget,
         NotificationPreferencesService prefs,
         IDiscordChannelNotifier notifier,
-        WebPushService push)
+        WebPushService push,
+        DiscordSocketHolder holder)
     {
         _budget = budget;
         _prefs = prefs;
         _notifier = notifier;
         _push = push;
+        _holder = holder;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            var connected = DiscordGatewayGate.IsConnected(_holder);
+
             try
             {
                 _budget.ProcessDueRecurring();
-                await SendDueAlertsAsync();
-                await MaybeSendWeeklyDigestAsync();
+
+                // The loop starts before the gateway is Ready. Sending while disconnected
+                // would be silently dropped by DiscordChannelNotifier while the alert is
+                // still marked sent (24h debounce / weekly digest), so defer those sends
+                // until the socket is up; recurring processing above still runs.
+                if (connected)
+                {
+                    await SendDueAlertsAsync();
+                    await MaybeSendWeeklyDigestAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -37,7 +52,10 @@ public class BudgetNotificationService
 
             try
             {
-                await Task.Delay(TimeSpan.FromHours(6), cancellationToken);
+                // Retry quickly while the gateway is down so an alert or the weekly digest
+                // whose tick lands before Ready is not pushed a full 6 hours past its window.
+                var wait = connected ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(1);
+                await Task.Delay(wait, cancellationToken);
             }
             catch (TaskCanceledException)
             {

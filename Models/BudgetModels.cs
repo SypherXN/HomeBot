@@ -67,6 +67,10 @@ public sealed class BudgetTransactionListItemModel
     public bool IsPending { get; set; }
     public string Currency { get; set; } = "USD";
     public double ExchangeRateToHome { get; set; } = 1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AccountIdAtDelete { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AccountCurrencyAtDelete { get; set; }
     public List<string> Tags { get; set; } = new();
     public List<BudgetTransactionSplitModel> Splits { get; set; } = new();
     public BudgetTransactionShareSummaryModel? ShareSummary { get; set; }
