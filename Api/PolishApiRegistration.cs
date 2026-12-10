@@ -67,7 +67,7 @@ public static class WebhooksApiRegistration
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Title))
                 return ApiResults.BadRequest("title required.", "missing_body");
-            if (!MediumFeaturesApiRegistration.TryActorPublic(http.Query, out var actor, out var actorErr))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var actorErr))
                 return actorErr!;
 
             var config = root.GetRequiredService<ConfigService>();
@@ -102,7 +102,7 @@ public static class WebhooksApiRegistration
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
                 return ApiResults.BadRequest("amountInput required.", "missing_body");
-            if (!MediumFeaturesApiRegistration.TryActorPublic(http.Query, out var actor, out var actorErr))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var actorErr))
                 return actorErr!;
             if (body.SpentByUserId == 0)
                 body.SpentByUserId = actor;
@@ -153,7 +153,7 @@ public static class WebhooksApiRegistration
             return err!;
         if (body is null || string.IsNullOrWhiteSpace(body.Name))
             return ApiResults.BadRequest("name required.", "missing_body");
-        if (!MediumFeaturesApiRegistration.TryActorPublic(http.Query, out var actor, out var actorErr))
+        if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var actorErr))
             return actorErr!;
 
         root.GetRequiredService<BuyService>().AddItem(

@@ -46,6 +46,9 @@ if [[ "${DB_PATH,,}" == "data source="* ]]; then
 fi
 [[ "${DB_PATH}" == /* ]] || DB_PATH="${APP_DIR}/${DB_PATH}"
 
+KEEP_DAYS="${HOMEBOT_BACKUP_KEEP_DAYS:-14}"
+HEALTH_URL="${HOMEBOT_HEALTH_URL:-http://127.0.0.1:5050/api/health}"
+
 snapshot_db() {
   local base stamp
   if [[ ! -f "${DB_PATH}" ]]; then
@@ -61,9 +64,32 @@ snapshot_db() {
   for ext in wal shm; do
     if [[ -f "${DB_PATH}-${ext}" ]]; then
       cp -a "${DB_PATH}-${ext}" "${BK_DIR}/${base}.${stamp}-${ext}"
+      touch "${BK_DIR}/${base}.${stamp}-${ext}"
     fi
   done
   echo "==> Pre-update database snapshot: ${BK_DIR}/${base}.${stamp}"
+  if [[ "${KEEP_DAYS}" =~ ^[0-9]+$ ]] && [[ "${KEEP_DAYS}" -gt 0 ]]; then
+    find "${BK_DIR}" -maxdepth 1 -type f -name "${base}.*" -mtime "+${KEEP_DAYS}" -delete
+  fi
+}
+
+wait_for_health() {
+  local attempt
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "==> curl not installed; skipping ${HEALTH_URL} check." >&2
+    return 0
+  fi
+  echo "==> Waiting for ${HEALTH_URL}..."
+  for attempt in $(seq 1 15); do
+    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
+      echo "==> Health check passed."
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: ${SERVICE_NAME} did not pass ${HEALTH_URL} within 15s." >&2
+  journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true
+  return 1
 }
 
 stopped=0
@@ -78,6 +104,16 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# Pull and build into publish.new while the live service keeps running; only stop for snapshot + atomic swap.
+echo "==> git pull (${APP_DIR})"
+sudo -u homebot bash -c "cd '${APP_DIR}' && git pull --ff-only"
+
+echo "==> script permissions"
+ensure_script_executables "${APP_DIR}"
+
+echo "==> dotnet publish (staging)"
+stage_homebot "${APP_DIR}"
+
 if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
   echo "==> Stopping ${SERVICE_NAME}..."
   systemctl stop "${SERVICE_NAME}"
@@ -86,19 +122,14 @@ fi
 
 snapshot_db
 
-echo "==> git pull (${APP_DIR})"
-sudo -u homebot bash -c "cd '${APP_DIR}' && git pull --ff-only"
-
-echo "==> script permissions"
-ensure_script_executables "${APP_DIR}"
-
-echo "==> dotnet publish"
-publish_homebot "${APP_DIR}"
+echo "==> Activating staged publish"
+activate_staged_homebot "${APP_DIR}"
 
 echo "==> Starting ${SERVICE_NAME}..."
 systemctl start "${SERVICE_NAME}"
-sleep 1
+stopped=0
+wait_for_health
 systemctl --no-pager status "${SERVICE_NAME}" || true
 
 echo ""
-echo "Done. curl -sS http://127.0.0.1:5050/api/health"
+echo "Done."

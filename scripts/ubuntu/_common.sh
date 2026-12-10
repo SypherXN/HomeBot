@@ -92,7 +92,24 @@ EOF
   systemctl daemon-reload
 }
 
-publish_homebot() {
+stage_homebot() {
+  local app_dir="$1"
+  local live="${app_dir}/publish" staging="${app_dir}/publish.new"
+
+  # Build into a staging tree. If dotnet publish fails midway, the directory systemd
+  # runs ("${live}") is untouched, so the live service (or restart trap) keeps the old build.
+  rm -rf "${staging}"
+  if ! sudo -u homebot bash -c "cd '${app_dir}' && dotnet publish -c Release -o '${staging}'"; then
+    echo "Publish failed; ${live} left unchanged." >&2
+    return 1
+  fi
+  if [[ ! -f "${staging}/HomeBot.dll" ]]; then
+    echo "Publish produced no ${staging}/HomeBot.dll; ${live} left unchanged." >&2
+    return 1
+  fi
+}
+
+activate_staged_homebot() {
   local app_dir="$1"
   local live="${app_dir}/publish" staging="${app_dir}/publish.new" previous="${app_dir}/publish.old"
 
@@ -107,15 +124,8 @@ publish_homebot() {
     fi
   fi
 
-  # Build into a staging tree. If dotnet publish fails midway, the directory systemd
-  # runs ("${live}") is untouched, so a caller's restart trap still starts the old build.
-  rm -rf "${staging}"
-  if ! sudo -u homebot bash -c "cd '${app_dir}' && dotnet publish -c Release -o '${staging}'"; then
-    echo "Publish failed; ${live} left unchanged." >&2
-    return 1
-  fi
   if [[ ! -f "${staging}/HomeBot.dll" ]]; then
-    echo "Publish produced no ${staging}/HomeBot.dll; ${live} left unchanged." >&2
+    echo "No staged build at ${staging}/HomeBot.dll; ${live} left unchanged." >&2
     return 1
   fi
 
@@ -132,6 +142,11 @@ publish_homebot() {
     fi
     return 1
   fi
+}
+
+publish_homebot() {
+  local app_dir="$1"
+  stage_homebot "${app_dir}" && activate_staged_homebot "${app_dir}"
 }
 
 # Git does not track the executable bit on these scripts; systemd units invoke them directly.

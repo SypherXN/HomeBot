@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { validActorId } from "../lib/validation";
@@ -65,19 +65,28 @@ export default function MealPlanPage() {
   const [recipeBusy, setRecipeBusy] = useState(false);
   const [shopBusy, setShopBusy] = useState(false);
   const [copyBusy, setCopyBusy] = useState(false);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
-    if (!canAuth) return;
+    const seq = ++loadSeqRef.current;
+    if (!canAuth) {
+      setLoading(false);
+      return;
+    }
     setErr(null);
     setLoading(true);
     try {
       const [r, p] = await Promise.all([getMealRecipes(tok), getMealPlan(tok, range.from, range.to)]);
+      if (seq !== loadSeqRef.current) return;
       setRecipes(r.recipes);
       setEntries(p.entries);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [canAuth, tok, range.from, range.to]);
 

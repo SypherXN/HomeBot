@@ -544,16 +544,18 @@ public sealed class FeaturesDocumentationApiTests : IDisposable
         var pushClient = _app.GetTestClient();
         pushClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
 
+        // Public IP literal avoids live DNS in offline test runs while passing SSRF endpoint validation.
+        const string endpoint = "https://93.184.216.34/sub/doc-test";
         var sub = await pushClient.PostAsJsonAsync("/api/push/subscribe", new
         {
-            endpoint = "https://push.example.com/sub/doc-test",
+            endpoint,
             keys = new { p256dh = "key", auth = "auth" },
         });
         sub.EnsureSuccessStatusCode();
 
         (await pushClient.PostAsJsonAsync("/api/push/unsubscribe", new
         {
-            endpoint = "https://push.example.com/sub/doc-test",
+            endpoint,
         })).EnsureSuccessStatusCode();
     }
 

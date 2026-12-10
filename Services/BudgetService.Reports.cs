@@ -37,11 +37,15 @@ public partial class BudgetService
     }
 
     public List<BudgetSummarySliceModel> GetSummaryByCategory(
-        string? month, ulong? spentByUserId, string? scope, string? kind = null)
+        string? month, ulong? spentByUserId, string? scope, string? kind = null) =>
+        GetSummaryByCategory(month, spentByUserId, scope, kind, data: null);
+
+    private List<BudgetSummarySliceModel> GetSummaryByCategory(
+        string? month, ulong? spentByUserId, string? scope, string? kind, ReportData? data)
     {
         var m = NormalizeMonth(month);
         var rowType = NormalizeSummaryKind(kind);
-        var groups = FilterExpenseIncomeRows(m, spentByUserId, null, scope)
+        var groups = FilterExpenseIncomeRows(m, spentByUserId, null, scope, data)
             .Where(r => r.Type == rowType)
             .GroupBy(r => (r.CategoryId, r.CategoryLabel))
             .Select(g => new { g.Key.CategoryId, g.Key.CategoryLabel, Total = BudgetMoney.Sum(g, x => x.HomeAmount) })
@@ -61,11 +65,15 @@ public partial class BudgetService
     }
 
     public List<BudgetSummarySliceModel> GetSummaryByUser(
-        string? month, int? categoryId, string? scope, string? kind = null)
+        string? month, int? categoryId, string? scope, string? kind = null) =>
+        GetSummaryByUser(month, categoryId, scope, kind, data: null);
+
+    private List<BudgetSummarySliceModel> GetSummaryByUser(
+        string? month, int? categoryId, string? scope, string? kind, ReportData? data)
     {
         var m = NormalizeMonth(month);
         var rowType = NormalizeSummaryKind(kind);
-        var groups = FilterExpenseIncomeRows(m, null, categoryId, scope)
+        var groups = FilterExpenseIncomeRows(m, null, categoryId, scope, data)
             .Where(r => r.Type == rowType)
             .GroupBy(r => r.SpentByUserId)
             .Select(g => new
@@ -94,14 +102,28 @@ public partial class BudgetService
         ulong SpentByUserId,
         double HomeAmount);
 
-    private List<ExpenseRow> FilterExpenseIncomeRows(string month, ulong? spentByUserId, int? categoryId, string? scope)
+    private sealed record ReportData(
+        Dictionary<int, string> Categories,
+        List<BudgetTransactionListItemModel> Transactions,
+        IReadOnlyDictionary<int, double> CostFactors);
+
+    private ReportData LoadReportData()
     {
-        _ = scope;
         var cats = GetCategories().ToDictionary(c => c.Id, c => c.Name);
         var allTx = LoadAllTransactions();
         var costFactors = BudgetAccountBalance.BuildAccountCostFactors(allTx);
+        return new ReportData(cats, allTx, costFactors);
+    }
+
+    private List<ExpenseRow> FilterExpenseIncomeRows(
+        string month, ulong? spentByUserId, int? categoryId, string? scope, ReportData? data = null)
+    {
+        _ = scope;
+        data ??= LoadReportData();
+        var cats = data.Categories;
+        var costFactors = data.CostFactors;
         var list = new List<ExpenseRow>();
-        foreach (var t in allTx.Where(t => MonthContainsDate(month, t.TransactionDate)))
+        foreach (var t in data.Transactions.Where(t => MonthContainsDate(month, t.TransactionDate)))
         {
             if (t.Type is not ("expense" or "income"))
                 continue;
@@ -206,7 +228,10 @@ public partial class BudgetService
         list.Add(new ExpenseRow(type, categoryId, categoryLabel, spentByUserId, BudgetMoney.Round(homeAmount)));
     }
 
-    public List<BudgetEnvelopeModel> GetEnvelopes(string month, ulong? spentByUserId)
+    public List<BudgetEnvelopeModel> GetEnvelopes(string month, ulong? spentByUserId) =>
+        GetEnvelopes(month, spentByUserId, data: null);
+
+    private List<BudgetEnvelopeModel> GetEnvelopes(string month, ulong? spentByUserId, ReportData? data)
     {
         month = NormalizeMonth(month);
         using var conn = _db.GetConnection();
@@ -219,37 +244,48 @@ public partial class BudgetService
             WHERE e.Month=$m
             ORDER BY c.SortOrder, c.Name";
         cmd.Parameters.AddWithValue("$m", month);
-        var envelopes = new List<BudgetEnvelopeModel>();
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        var rows = new List<(int Id, string Month, int CategoryId, string CategoryName, double Target, double LeaveAmount)>();
+        using (var reader = cmd.ExecuteReader())
         {
-            var catId = reader.GetInt32(2);
-            var actual = SumCategoryExpenses(month, catId, spentByUserId);
-            var target = reader.GetDouble(4);
-            var leaveAmount = reader.GetDouble(5);
+            while (reader.Read())
+            {
+                rows.Add((
+                    reader.GetInt32(0),
+                    reader.GetString(1),
+                    reader.GetInt32(2),
+                    reader.GetString(3),
+                    reader.GetDouble(4),
+                    reader.GetDouble(5)));
+            }
+        }
+
+        if (rows.Count == 0)
+            return new List<BudgetEnvelopeModel>();
+
+        var actualByCategory = FilterExpenseIncomeRows(month, spentByUserId, null, null, data)
+            .Where(r => r.Type == "expense" && r.CategoryId.HasValue)
+            .GroupBy(r => r.CategoryId!.Value)
+            .ToDictionary(g => g.Key, g => BudgetMoney.Sum(g, r => r.HomeAmount));
+
+        var envelopes = new List<BudgetEnvelopeModel>(rows.Count);
+        foreach (var r in rows)
+        {
+            var actual = actualByCategory.GetValueOrDefault(r.CategoryId);
             envelopes.Add(new BudgetEnvelopeModel
             {
-                Id = reader.GetInt32(0),
-                Month = reader.GetString(1),
-                CategoryId = catId,
-                CategoryName = reader.GetString(3),
-                TargetAmount = target,
-                LeaveAmount = leaveAmount,
+                Id = r.Id,
+                Month = r.Month,
+                CategoryId = r.CategoryId,
+                CategoryName = r.CategoryName,
+                TargetAmount = r.Target,
+                LeaveAmount = r.LeaveAmount,
                 ActualAmount = actual,
-                Remaining = BudgetMoney.Round(target - actual),
-                PercentUsed = target > 0 ? Math.Round(actual / target * 100, 1) : 0
+                Remaining = BudgetMoney.Round(r.Target - actual),
+                PercentUsed = r.Target > 0 ? Math.Round(actual / r.Target * 100, 1) : 0
             });
         }
 
         return envelopes;
-    }
-
-    private double SumCategoryExpenses(string month, int categoryId, ulong? spentByUserId)
-    {
-        return BudgetMoney.Sum(
-            FilterExpenseIncomeRows(month, spentByUserId, categoryId, null)
-                .Where(r => r.Type == "expense" && r.CategoryId == categoryId),
-            r => r.HomeAmount);
     }
 
     public void SetEnvelope(string month, int categoryId, double targetAmount, ulong actor, double leaveAmount = 0)
@@ -425,8 +461,9 @@ public partial class BudgetService
         var dayOfMonth = today.Year == year && today.Month == mon ? today.Day : daysInMonth;
         var factor = dayOfMonth > 0 ? (double)daysInMonth / dayOfMonth : 1;
 
-        var envelopes = GetEnvelopes(month, null).ToDictionary(e => e.CategoryId);
-        var byCat = GetSummaryByCategory(month, null, null);
+        var data = LoadReportData();
+        var envelopes = GetEnvelopes(month, null, data).ToDictionary(e => e.CategoryId);
+        var byCat = GetSummaryByCategory(month, null, null, null, data);
         return byCat.Select(s =>
         {
             var catId = int.TryParse(s.Key, out var id) ? id : 0;
@@ -447,6 +484,7 @@ public partial class BudgetService
         months = Math.Clamp(months, 1, 36);
         var end = DateTime.UtcNow;
         var start = end.AddMonths(-months + 1);
+        var data = LoadReportData();
         var points = new List<BudgetTrendPointModel>();
 
         for (var d = new DateTime(start.Year, start.Month, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -456,7 +494,7 @@ public partial class BudgetService
             var m = d.ToString("yyyy-MM");
             if (groupBy == "user")
             {
-                foreach (var slice in GetSummaryByUser(m, null, null))
+                foreach (var slice in GetSummaryByUser(m, null, null, null, data))
                 {
                     points.Add(new BudgetTrendPointModel
                     {
@@ -469,7 +507,7 @@ public partial class BudgetService
             }
             else
             {
-                foreach (var slice in GetSummaryByCategory(m, null, null))
+                foreach (var slice in GetSummaryByCategory(m, null, null, null, data))
                 {
                     points.Add(new BudgetTrendPointModel
                     {
@@ -487,6 +525,7 @@ public partial class BudgetService
 
     public List<BudgetTaxSummaryLineModel> GetTaxSummary(int year)
     {
+        var data = LoadReportData();
         var lines = new Dictionary<int, (string Name, double Total)>();
         foreach (var c in GetCategories().Where(c => c.IsTaxDeductible))
             lines[c.Id] = (c.Name, 0);
@@ -494,7 +533,7 @@ public partial class BudgetService
         for (var m = 1; m <= 12; m++)
         {
             var month = $"{year:D4}-{m:D2}";
-            foreach (var row in FilterExpenseIncomeRows(month, null, null, null).Where(r => r.Type == "expense"))
+            foreach (var row in FilterExpenseIncomeRows(month, null, null, null, data).Where(r => r.Type == "expense"))
             {
                 if (!row.CategoryId.HasValue || !lines.ContainsKey(row.CategoryId.Value))
                     continue;

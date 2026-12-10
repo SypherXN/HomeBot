@@ -1,6 +1,8 @@
 using System.Collections.Generic;
+using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -187,6 +189,18 @@ public static class HomeBotApiHost
     public static void Configure(WebApplication app, IServiceProvider root, string apiToken)
     {
         HomeBotApiPhase3.UseApiExceptionHandling(app);
+
+        var forwarded = new ForwardedHeadersOptions
+        {
+            ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+            ForwardLimit = 1,
+        };
+        forwarded.KnownIPNetworks.Clear();
+        forwarded.KnownProxies.Clear();
+        forwarded.KnownProxies.Add(IPAddress.Loopback);
+        forwarded.KnownProxies.Add(IPAddress.IPv6Loopback);
+        app.UseForwardedHeaders(forwarded);
+
         HomeBotApiPhase3.UseApiHttpLogging(app);
 
         app.UseCors("WebUiOrigins");
@@ -280,12 +294,12 @@ public static class HomeBotApiHost
                 accepted = true;
                 credentialKind = HomeBotApiRegistration.CredentialKindStatic;
             }
-            else if (jwtOk && HomeBotJwtTokens.TryValidate(token, jwtSecret!, out _, out var jwtDiscordId))
+            else if (jwtOk &&
+                     root.GetRequiredService<WebAuthService>().TryValidateAccessToken(token, jwtSecret!, out var jwtActor))
             {
                 accepted = true;
                 credentialKind = HomeBotApiRegistration.CredentialKindJwt;
-                if (ulong.TryParse(jwtDiscordId, out var jwtActor) && jwtActor != 0)
-                    verifiedActor = jwtActor;
+                verifiedActor = jwtActor;
             }
 
             if (!accepted)
@@ -296,8 +310,7 @@ public static class HomeBotApiHost
                 return;
             }
 
-            // Carry which credential authenticated this request (and the JWT's verified Discord id) so routes
-            // such as /undo can refuse a caller-supplied actorUserId under web-JWT auth.
+            // Keep the web JWT's verified Discord id separate from caller-supplied actorUserId.
             context.Items[HomeBotApiRegistration.CredentialKindItemKey] = credentialKind;
             if (verifiedActor is ulong verifiedActorId)
                 context.Items[HomeBotApiRegistration.VerifiedActorItemKey] = verifiedActorId;

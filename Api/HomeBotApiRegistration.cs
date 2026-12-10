@@ -24,52 +24,48 @@ public static class HomeBotApiRegistration
     /// <summary>HttpContext.Items key set by the API auth middleware holding the web JWT's verified Discord id.</summary>
     public const string VerifiedActorItemKey = "homebot.credential.actor";
 
-    private static bool TryActor(IQueryCollection query, out ulong actor, out IResult? error)
+    /// <summary>
+    /// A verified web JWT fixes the actor. Static-token and webhook callers retain the route's actor input.
+    /// </summary>
+    internal static bool TryActor(HttpContext http, out ulong actor, out IResult? error) =>
+        TryActor(http, null, out actor, out error);
+
+    private static bool TryActor(HttpContext http, ulong? bodyActor, out ulong actor, out IResult? error)
     {
         actor = 0;
         error = null;
-        if (!ulong.TryParse(query["actorUserId"], out actor) || actor == 0)
+
+        var query = http.Request.Query;
+        if (!http.Items.TryGetValue(VerifiedActorItemKey, out var rawActor))
         {
+            if (bodyActor is ulong legacyBodyActor && legacyBodyActor != 0)
+            {
+                actor = legacyBodyActor;
+                return true;
+            }
+            if (ulong.TryParse(query["actorUserId"], out actor) && actor != 0)
+                return true;
             error = ApiResults.BadRequest(
                 "Non-zero query parameter 'actorUserId' (Discord user id) is required.",
                 "actor_required");
             return false;
         }
 
-        return true;
-    }
-
-    /// <summary>
-    /// Resolves the /undo actor. A verified web JWT fixes the actor and an optional actorUserId must match it;
-    /// the static service token keeps the query-only contract. No credential never falls back to static.
-    /// </summary>
-    private static bool TryUndoActor(HttpContext http, out ulong actor, out IResult? error)
-    {
-        actor = 0;
-        error = null;
-
-        var kind = http.Items.TryGetValue(CredentialKindItemKey, out var rawKind) ? rawKind as string : null;
-
-        if (string.Equals(kind, CredentialKindStatic, StringComparison.Ordinal))
-            return TryActor(http.Request.Query, out actor, out error);
-
-        if (!string.Equals(kind, CredentialKindJwt, StringComparison.Ordinal) ||
-            !http.Items.TryGetValue(VerifiedActorItemKey, out var rawActor) ||
-            rawActor is not ulong verified ||
-            verified == 0)
+        if (rawActor is not ulong verified || verified == 0)
         {
             error = Results.Json(
-                new ApiErrorBody("A verified bearer token is required for undo.", "unauthorized"),
+                new ApiErrorBody("A verified actor is required.", "unauthorized"),
                 statusCode: StatusCodes.Status401Unauthorized);
             return false;
         }
 
-        var requested = http.Request.Query["actorUserId"].ToString();
-        if (!string.IsNullOrWhiteSpace(requested) &&
-            (!ulong.TryParse(requested, out var requestedId) || requestedId != verified))
+        if ((query.TryGetValue("actorUserId", out var requested) &&
+             !string.IsNullOrWhiteSpace(requested.ToString()) &&
+             (!ulong.TryParse(requested, out var requestedId) || requestedId != verified)) ||
+            (bodyActor is ulong supplied && supplied != 0 && supplied != verified))
         {
             error = ApiResults.Forbidden(
-                "Query parameter 'actorUserId' does not match the authenticated user.",
+                "'actorUserId' does not match the authenticated user.",
                 "actor_mismatch");
             return false;
         }
@@ -405,7 +401,7 @@ public static class HomeBotApiRegistration
             if (body is null)
                 return ApiResults.BadRequest("Request body is required.", "missing_body");
 
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var name = body.Name ?? "";
@@ -477,29 +473,33 @@ public static class HomeBotApiRegistration
             return Results.Ok(new { ok = true });
         });
 
-        w.MapPost("/buy/items/bulk-complete", (BulkItemIdsRequest? body) =>
+        w.MapPost("/buy/items/bulk-complete", (HttpContext http, BulkItemIdsRequest? body) =>
         {
             if (body?.Ids is null || body.Ids.Count == 0)
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            var count = root.GetRequiredService<BuyService>().BulkCompleteItems(body.Ids, body.ActorUserId);
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+                return err!;
+            var count = root.GetRequiredService<BuyService>().BulkCompleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
         });
 
-        w.MapPost("/buy/items/bulk-delete", (BulkItemIdsRequest? body) =>
+        w.MapPost("/buy/items/bulk-delete", (HttpContext http, BulkItemIdsRequest? body) =>
         {
             if (body?.Ids is null || body.Ids.Count == 0)
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            var count = root.GetRequiredService<BuyService>().BulkDeleteItems(body.Ids, body.ActorUserId);
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+                return err!;
+            var count = root.GetRequiredService<BuyService>().BulkDeleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
         });
 
         w.MapPost("/buy/items/{id:int}/complete", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -512,7 +512,7 @@ public static class HomeBotApiRegistration
 
         w.MapDelete("/buy/items/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -558,7 +558,7 @@ public static class HomeBotApiRegistration
             if (body is null)
                 return ApiResults.BadRequest("Request body is required.", "missing_body");
 
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var name = body.Name ?? "";
@@ -643,29 +643,33 @@ public static class HomeBotApiRegistration
             return Results.Ok(new { ok = true });
         });
 
-        w.MapPost("/wishlist/items/bulk-complete", (BulkItemIdsRequest? body) =>
+        w.MapPost("/wishlist/items/bulk-complete", (HttpContext http, BulkItemIdsRequest? body) =>
         {
             if (body?.Ids is null || body.Ids.Count == 0)
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            var count = root.GetRequiredService<WishlistService>().BulkCompleteItems(body.Ids, body.ActorUserId);
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+                return err!;
+            var count = root.GetRequiredService<WishlistService>().BulkCompleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
         });
 
-        w.MapPost("/wishlist/items/bulk-delete", (BulkItemIdsRequest? body) =>
+        w.MapPost("/wishlist/items/bulk-delete", (HttpContext http, BulkItemIdsRequest? body) =>
         {
             if (body?.Ids is null || body.Ids.Count == 0)
                 return ApiResults.BadRequest("ids array is required.", "missing_ids");
             if (body.Ids.Count > 50)
                 return ApiResults.BadRequest("At most 50 ids per request.", "too_many_ids");
-            var count = root.GetRequiredService<WishlistService>().BulkDeleteItems(body.Ids, body.ActorUserId);
+            if (!TryActor(http, body.ActorUserId, out var actor, out var err))
+                return err!;
+            var count = root.GetRequiredService<WishlistService>().BulkDeleteItems(body.Ids, actor);
             return Results.Ok(new { ok = true, count });
         });
 
         w.MapPost("/wishlist/items/{id:int}/complete", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -678,7 +682,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/wishlist/items/{id:int}/add-to-buy", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -693,7 +697,7 @@ public static class HomeBotApiRegistration
 
         w.MapDelete("/wishlist/items/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -808,7 +812,7 @@ public static class HomeBotApiRegistration
 
         w.MapDelete("/money/transactions/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -821,7 +825,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/calendar/import.ics", async (HttpRequest http) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             string icsText;
@@ -976,7 +980,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/calendar/items/{id:int}/complete", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -989,7 +993,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/calendar/items/{id:int}/omit-instance", (HttpRequest http, int id, CalendarInstanceOmitRequest? body) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.InstanceStartUtc))
                 return ApiResults.BadRequest("instanceStartUtc is required.", "missing_body");
@@ -1016,7 +1020,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/calendar/items/{id:int}/complete-instance", (HttpRequest http, int id, CalendarInstanceOmitRequest? body) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.InstanceStartUtc))
                 return ApiResults.BadRequest("instanceStartUtc is required.", "missing_body");
@@ -1043,7 +1047,7 @@ public static class HomeBotApiRegistration
 
         w.MapPatch("/calendar/items/{id:int}/instance", (HttpRequest http, int id, CalendarInstancePatchRequest? body) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.InstanceStartUtc))
                 return ApiResults.BadRequest("instanceStartUtc is required.", "missing_body");
@@ -1070,7 +1074,7 @@ public static class HomeBotApiRegistration
 
         w.MapDelete("/calendar/items/{id:int}/instance", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var iso = http.Query["instanceStartUtc"].ToString();
             if (string.IsNullOrWhiteSpace(iso))
@@ -1096,7 +1100,7 @@ public static class HomeBotApiRegistration
 
         w.MapDelete("/calendar/items/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var idErr = Validation.ValidateId(id);
@@ -1109,7 +1113,7 @@ public static class HomeBotApiRegistration
 
         w.MapPost("/undo", (HttpContext http) =>
         {
-            if (!TryUndoActor(http, out var actor, out var err))
+            if (!TryActor(http, out var actor, out var err))
                 return err!;
 
             var result = root.GetRequiredService<UndoService>().ApplyLastUndo(actor);

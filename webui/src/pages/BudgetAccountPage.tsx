@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useHorizontalSwipe } from "../hooks/useHorizontalSwipe";
@@ -58,12 +58,23 @@ export default function BudgetAccountPage() {
   const [deleteTarget, setDeleteTarget] = useState<BudgetTransactionListItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [accounts, setAccounts] = useState<BudgetAccount[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const loadingRef = useRef(false);
+  const loadingMoreRef = useRef(false);
 
   const swipe = useHorizontalSwipe((dir) => setMonth((m) => shiftMonth(m, dir)));
 
   const load = useCallback(async () => {
     if (!tok || !accountId) return;
+    const seq = ++loadSeqRef.current;
+    loadingRef.current = true;
+    setLoading(true);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setHasNext(false);
     setError(null);
     try {
       const [accts, cats, txs] = await Promise.all([
@@ -71,6 +82,7 @@ export default function BudgetAccountPage() {
         getBudgetCategories(tok),
         getBudgetTransactions(tok, 0, { month, accountId }),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setAccounts(accts);
       setAccount(accts.find((a) => String(a.id) === accountId) ?? null);
       setCategories(cats);
@@ -78,7 +90,13 @@ export default function BudgetAccountPage() {
       setHasNext(txs.hasNext);
       setPage(0);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === loadSeqRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   }, [tok, accountId, month]);
 
@@ -87,12 +105,27 @@ export default function BudgetAccountPage() {
   }, [load]);
 
   async function loadMore() {
-    if (!hasNext) return;
+    if (!hasNext || loadingRef.current || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const seq = loadSeqRef.current;
     const next = page + 1;
-    const txs = await getBudgetTransactions(tok, next, { month, accountId });
-    setItems((prev) => [...prev, ...txs.items]);
-    setHasNext(txs.hasNext);
-    setPage(next);
+    try {
+      const txs = await getBudgetTransactions(tok, next, { month, accountId });
+      if (seq !== loadSeqRef.current) return;
+      setItems((prev) => [...prev, ...txs.items]);
+      setHasNext(txs.hasNext);
+      setPage(next);
+    } catch (e) {
+      if (seq === loadSeqRef.current) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (seq === loadSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
   }
 
   const utilization = useMemo(() => {
@@ -112,8 +145,10 @@ export default function BudgetAccountPage() {
     const rows = items.filter((r) => r.type === "valuation");
     return rows.reduce<BudgetTransactionListItem | null>((latest, row) => {
       if (!latest) return row;
-      if (row.transactionDate !== latest.transactionDate) {
-        return row.transactionDate > latest.transactionDate ? row : latest;
+      const rowDay = row.transactionDate?.slice(0, 10) ?? "";
+      const latestDay = latest.transactionDate?.slice(0, 10) ?? "";
+      if (rowDay !== latestDay) {
+        return rowDay > latestDay ? row : latest;
       }
       // Two updates on one day: the later insert (higher id) is the current value.
       return row.id > latest.id ? row : latest;
@@ -171,7 +206,8 @@ export default function BudgetAccountPage() {
             )}
             {isInvestment && lastValuation && (
               <p className="text-xs text-slate-500">
-                {formatSignedMoney(lastValuation.amount)} · updated {budgetDayLabel(lastValuation.transactionDate)}
+                {formatSignedMoney(lastValuation.amount)} · updated{" "}
+                {budgetDayLabel(lastValuation.transactionDate?.slice(0, 10) || "undated")}
               </p>
             )}
           </div>
@@ -241,8 +277,13 @@ export default function BudgetAccountPage() {
           ))
         )}
         {hasNext && (
-          <button type="button" onClick={() => void loadMore()} className="m-4 mt-0 w-[calc(100%-2rem)] rounded-lg hb-btn-soft px-4 py-2 text-sm text-slate-200">
-            Load more
+          <button
+            type="button"
+            disabled={loading || loadingMore}
+            onClick={() => void loadMore()}
+            className="m-4 mt-0 w-[calc(100%-2rem)] rounded-lg hb-btn-soft px-4 py-2 text-sm text-slate-200 disabled:opacity-50"
+          >
+            {loadingMore ? "Loading…" : "Load more"}
           </button>
         )}
       </section>

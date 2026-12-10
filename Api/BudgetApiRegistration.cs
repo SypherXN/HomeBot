@@ -189,7 +189,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/categories", (HttpRequest http, BudgetCategoryCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("name is required.", "missing_name");
@@ -200,7 +200,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/categories/{id:int}", (HttpRequest http, int id, BudgetCategoryUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("name is required.", "missing_name");
@@ -211,7 +211,7 @@ public static class BudgetApiRegistration
 
         w.MapDelete("/budget/categories/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var ok = root.GetRequiredService<BudgetService>().DeleteCategory(id, actor);
             return ok ? Results.Ok(new { ok = true }) : ApiResults.NotFound("Category not found.", "not_found");
@@ -219,7 +219,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/transactions", async (HttpRequest http, BudgetTransactionCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
                 return ApiResults.BadRequest("amountInput is required.", "missing_amount");
@@ -276,7 +276,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/transfers", async (HttpRequest http, BudgetTransferCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -311,7 +311,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/transactions/{id:int}", (HttpRequest http, int id, BudgetTransactionUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -356,7 +356,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/accounts/{id:int}", (HttpRequest http, int id, BudgetAccountUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -369,9 +369,16 @@ public static class BudgetApiRegistration
                 || body.Color != null;
             if (hasFields)
             {
-                ok = svc.UpdateAccount(
-                    id, body.Name, body.AccountType, body.Currency, body.CreditLimit, body.Color,
-                    applyColor: body.Color != null, actor);
+                try
+                {
+                    ok = svc.UpdateAccount(
+                        id, body.Name, body.AccountType, body.Currency, body.CreditLimit, body.Color,
+                        applyColor: body.Color != null, actor);
+                }
+                catch (ArgumentException ex)
+                {
+                    return ApiResults.BadRequest(ex.Message, "validation_error");
+                }
             }
             if (body.IsActive.HasValue)
                 ok = svc.SetAccountActive(id, body.IsActive.Value, actor) || ok;
@@ -382,7 +389,7 @@ public static class BudgetApiRegistration
 
         w.MapPut("/budget/accounts/order", (HttpRequest http, BudgetAccountReorderRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body?.AccountIds is not { Count: > 0 })
                 return ApiResults.BadRequest("accountIds required.", "missing_ids");
@@ -399,7 +406,7 @@ public static class BudgetApiRegistration
 
         w.MapDelete("/budget/transactions/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             try
             {
@@ -415,7 +422,7 @@ public static class BudgetApiRegistration
 
         w.MapPut("/budget/envelopes", (HttpRequest http, BudgetEnvelopeSetRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Month))
                 return ApiResults.BadRequest("month and categoryId required.", "missing_fields");
@@ -426,7 +433,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/envelopes/roll", (HttpRequest http, BudgetEnvelopeRollRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.FromMonth) || string.IsNullOrWhiteSpace(body.ToMonth))
                 return ApiResults.BadRequest("fromMonth and toMonth are required.", "missing_fields");
@@ -437,7 +444,7 @@ public static class BudgetApiRegistration
 
         w.MapPut("/budget/month-notes", (HttpRequest http, BudgetMonthNotePutRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Month))
                 return ApiResults.BadRequest("month is required.", "missing_month");
@@ -447,7 +454,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/accounts/{id:int}/opening-balance", (HttpRequest http, int id, BudgetOpeningBalanceRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
                 return ApiResults.BadRequest("amountInput is required.", "missing_amount");
@@ -466,7 +473,7 @@ public static class BudgetApiRegistration
         // Records an investment account's total value (a dated `valuation` row; never spend or income).
         w.MapPost("/budget/accounts/{id:int}/value", (HttpRequest http, int id, BudgetInvestmentValueRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
                 return ApiResults.BadRequest("amountInput is required.", "missing_amount");
@@ -493,7 +500,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/goals", (HttpRequest http, BudgetGoalCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("name required.", "missing_name");
@@ -504,7 +511,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/goals/{id:int}", (HttpRequest http, int id, BudgetGoalUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -516,7 +523,7 @@ public static class BudgetApiRegistration
 
         w.MapDelete("/budget/goals/{id:int}", (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var ok = root.GetRequiredService<BudgetService>().DeleteGoal(id, actor);
             return ok ? Results.Ok(new { ok = true }) : ApiResults.NotFound("Goal not found.", "not_found");
@@ -524,7 +531,7 @@ public static class BudgetApiRegistration
 
         w.MapPut("/budget/income-plan", (HttpRequest http, BudgetIncomePlanSetRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Month))
                 return ApiResults.BadRequest("month required.", "missing_month");
@@ -534,7 +541,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/recurring", (HttpRequest http, BudgetRecurringCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -561,7 +568,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/bills", async (HttpRequest http, BudgetBillCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("name required.", "missing_name");
@@ -583,7 +590,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/bills/{id:int}/calendar-reminder", async (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var svc = root.GetRequiredService<BudgetService>();
             var bill = svc.GetBills(false).FirstOrDefault(b => b.Id == id);
@@ -607,7 +614,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/bills/{id:int}/skip", (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var month = http.Query["month"].ToString();
             if (string.IsNullOrWhiteSpace(month))
@@ -618,7 +625,7 @@ public static class BudgetApiRegistration
 
         w.MapDelete("/budget/bills/{id:int}/skip", (HttpRequest http, int id) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var month = http.Query["month"].ToString();
             if (string.IsNullOrWhiteSpace(month))
@@ -629,7 +636,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/bills/{id:int}/pay", async (HttpRequest http, int id, BudgetBillPayRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.AmountInput))
                 return ApiResults.BadRequest("amountInput required.", "missing_amount");
@@ -651,7 +658,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/bills/{id:int}", (HttpRequest http, int id, BudgetBillUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -665,7 +672,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/recurring/{id:int}", (HttpRequest http, int id, BudgetRecurringUpdateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -688,7 +695,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/accounts", (HttpRequest http, BudgetAccountCreateRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("name required.", "missing_name");
@@ -699,7 +706,7 @@ public static class BudgetApiRegistration
 
         w.MapPut("/budget/exchange-rates", (HttpRequest http, BudgetExchangeRateSetRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null)
                 return ApiResults.BadRequest("body required.", "missing_body");
@@ -711,7 +718,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/import.csv", async (HttpRequest http) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var form = await http.ReadFormAsync();
             var file = form.Files.FirstOrDefault();
@@ -741,7 +748,7 @@ public static class BudgetApiRegistration
 
         w.MapPatch("/budget/shares/{id:int}", (HttpRequest http, int id, BudgetShareStatusRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Status))
                 return ApiResults.BadRequest("status is required.", "missing_status");
@@ -758,7 +765,7 @@ public static class BudgetApiRegistration
 
         w.MapPost("/budget/notifications/dismiss", (HttpRequest http, BudgetNotificationDismissRequest? body) =>
         {
-            if (!HomeBotApiRegistrationTryActor.TryActor(http.Query, out _, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out _, out var err))
                 return err!;
             if (body is null || string.IsNullOrWhiteSpace(body.Key))
                 return ApiResults.BadRequest("key is required.", "missing_key");
@@ -773,24 +780,5 @@ public static class BudgetApiRegistration
             return null;
         var key = value.ToString().Trim();
         return key.Length == 0 ? null : key;
-    }
-}
-
-/// <summary>Shared actor validation for budget routes (mirrors HomeBotApiRegistration).</summary>
-public static class HomeBotApiRegistrationTryActor
-{
-    public static bool TryActor(IQueryCollection query, out ulong actor, out IResult? error)
-    {
-        actor = 0;
-        error = null;
-        if (!ulong.TryParse(query["actorUserId"], out actor) || actor == 0)
-        {
-            error = ApiResults.BadRequest(
-                "Non-zero query parameter 'actorUserId' (Discord user id) is required.",
-                "actor_required");
-            return false;
-        }
-
-        return true;
     }
 }

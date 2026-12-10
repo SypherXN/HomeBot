@@ -41,7 +41,7 @@ public static class MealPlanningApiRegistration
                 return ApiResults.BadRequest("planDate is required.", "missing_body");
             ulong actor = 0;
             if (body.AddToCalendar &&
-                !MediumFeaturesApiRegistration.TryActorPublic(http.Query, out actor, out var actorErr))
+                !HomeBotApiRegistration.TryActor(http.HttpContext, out actor, out var actorErr))
                 return actorErr!;
             var id = root.GetRequiredService<MealPlanningService>().AddPlanEntry(body, actor);
             return Results.Created($"/api/meals/plan/{id}", new { ok = true, id });
@@ -56,7 +56,7 @@ public static class MealPlanningApiRegistration
 
         w.MapPost("/plan/{id:int}/add-to-buy", (HttpRequest http, int id) =>
         {
-            if (!MediumFeaturesApiRegistration.TryActorPublic(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var n = root.GetRequiredService<MealPlanningService>().AddPlanIngredientsToBuyList(id, actor);
             return Results.Ok(new { ok = true, added = n });
@@ -64,7 +64,7 @@ public static class MealPlanningApiRegistration
 
         w.MapPost("/plan/{id:int}/calendar", (HttpRequest http, int id) =>
         {
-            if (!MediumFeaturesApiRegistration.TryActorPublic(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
             var calId = root.GetRequiredService<MealPlanningService>().AddPlanEntryToCalendar(id, actor);
             if (!calId.HasValue)

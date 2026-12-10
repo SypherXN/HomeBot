@@ -26,7 +26,7 @@ public static class HomeBotAuthApi
                 return ApiResults.Validation("username and password are required.");
 
             var auth = root.GetRequiredService<WebAuthService>();
-            var pair = auth.TryLogin(body.Username, body.Password);
+            var pair = auth.TryLogin(body.Username, body.Password, out var tokenStamp);
             if (pair is null)
             {
                 return Results.Json(
@@ -39,7 +39,7 @@ public static class HomeBotAuthApi
             _ = audit.NotifyWebSignInAsync("password", username, discordUserId);
 
             var refreshSvc = root.GetRequiredService<WebRefreshTokenService>();
-            var (rPlain, rExp) = refreshSvc.IssueForUser(username, discordUserId);
+            var (rPlain, rExp) = refreshSvc.IssueForUser(username, discordUserId, tokenStamp);
             var refreshTtl = (int)Math.Clamp((rExp - DateTimeOffset.UtcNow).TotalSeconds, 1, int.MaxValue);
 
             return Results.Ok(new WebAuthSessionResponse(
@@ -216,7 +216,7 @@ public static class HomeBotAuthApi
             var refreshSvc = root.GetRequiredService<WebRefreshTokenService>();
             var auth = root.GetRequiredService<WebAuthService>();
 
-            var replacement = refreshSvc.TryConsumeAndReplace(body.RefreshToken, out var accountChanged);
+            var replacement = refreshSvc.TryConsumeAndReplace(body.RefreshToken, out var accountChanged, out var tokenStamp);
             if (replacement is null)
             {
                 if (accountChanged)
@@ -231,7 +231,7 @@ public static class HomeBotAuthApi
             var issued = false;
             try
             {
-                var jwt = auth.TryIssueJwtForWebUserByDiscordId(discordUserId);
+                var jwt = auth.TryIssueJwtForWebUserByDiscordId(discordUserId, out _, expectedTokenStamp: tokenStamp);
                 if (jwt is not { } session || !string.Equals(session.Username, username, StringComparison.OrdinalIgnoreCase))
                     return AccountChanged();
 
@@ -250,7 +250,7 @@ public static class HomeBotAuthApi
             finally
             {
                 if (!issued)
-                    refreshSvc.RevokePlain(newR);
+                    refreshSvc.DeleteByPlain(newR);
             }
 
             static IResult AccountChanged() => Results.Json(
@@ -286,7 +286,8 @@ public static class HomeBotAuthApi
             if (!WebAuthService.IsJwtSecretConfigured(secret))
                 return Results.Json(new ApiErrorBody("Invalid or expired token.", "unauthorized"), statusCode: 401);
 
-            if (!HomeBotJwtTokens.TryValidate(token, secret!, out var username, out var discordUserId))
+            if (!HomeBotJwtTokens.TryValidate(token, secret!, out var username, out var discordUserId) ||
+                !root.GetRequiredService<WebAuthService>().TryValidateAccessToken(token, secret!, out _))
             {
                 return Results.Json(new ApiErrorBody("Invalid or expired token.", "unauthorized"), statusCode: 401);
             }

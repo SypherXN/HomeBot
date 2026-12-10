@@ -34,15 +34,19 @@ public sealed class WebRefreshTokenService
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(plain)));
 
     /// <summary>Inserts a new refresh row and returns the plaintext token (show once to the client).</summary>
-    public (string PlainToken, DateTimeOffset ExpiresAt) IssueForUser(string username, string discordUserId)
+    public (string PlainToken, DateTimeOffset ExpiresAt) IssueForUser(string username, string discordUserId) =>
+        IssueForUser(username, discordUserId, null);
+
+    internal (string PlainToken, DateTimeOffset ExpiresAt) IssueForUser(
+        string username, string discordUserId, string? tokenStamp)
     {
         using var conn = _db.GetConnection();
         conn.Open();
-        return InsertForUser(conn, username, discordUserId);
+        return InsertForUser(conn, username, discordUserId, tokenStamp);
     }
 
     private static (string PlainToken, DateTimeOffset ExpiresAt) InsertForUser(
-        SqliteConnection conn, string username, string discordUserId, SqliteTransaction? tx = null)
+        SqliteConnection conn, string username, string discordUserId, string? tokenStamp, SqliteTransaction? tx = null)
     {
         var buf = new byte[32];
         RandomNumberGenerator.Fill(buf);
@@ -54,14 +58,17 @@ public sealed class WebRefreshTokenService
 
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = @"
-            INSERT INTO WebRefreshTokens (TokenHash, Username, DiscordUserId, ExpiresAt, CreatedAt)
-            VALUES ($h, $u, $d, $e, $c)";
+        cmd.CommandText = $@"
+            INSERT INTO WebRefreshTokens (TokenHash, Username, DiscordUserId, ExpiresAt, CreatedAt, TokenStamp)
+            VALUES ($h, $u, $d, $e, $c, COALESCE($stamp, (
+                SELECT {WebAuthService.TokenStampSql} FROM WebUsers
+                WHERE ltrim(trim(DiscordUserId), '0') = ltrim($d, '0') AND IsActive = 1)))";
         cmd.Parameters.AddWithValue("$h", hash);
         cmd.Parameters.AddWithValue("$u", username.Trim());
         cmd.Parameters.AddWithValue("$d", discordUserId.Trim());
         cmd.Parameters.AddWithValue("$e", expStr);
         cmd.Parameters.AddWithValue("$c", created);
+        cmd.Parameters.AddWithValue("$stamp", (object?)tokenStamp ?? DBNull.Value);
         cmd.ExecuteNonQuery();
 
         return (plain, exp);
@@ -69,9 +76,17 @@ public sealed class WebRefreshTokenService
 
     /// <summary>Consumes a refresh token once and replaces it only if its account is still eligible.</summary>
     public (string PlainToken, DateTimeOffset ExpiresAt, string Username, string DiscordUserId)? TryConsumeAndReplace(
-        string plain, out bool accountChanged)
+        string plain, out bool accountChanged) => TryConsumeAndReplace(plain, out accountChanged, out _);
+
+    internal (string PlainToken, DateTimeOffset ExpiresAt, string Username, string DiscordUserId)? TryConsumeAndReplace(
+        string plain, out bool accountChanged, out string tokenStamp) =>
+        Consume(plain, revoke: false, out accountChanged, out tokenStamp);
+
+    private (string PlainToken, DateTimeOffset ExpiresAt, string Username, string DiscordUserId)? Consume(
+        string plain, bool revoke, out bool accountChanged, out string tokenStamp)
     {
         accountChanged = false;
+        tokenStamp = "";
         if (string.IsNullOrWhiteSpace(plain))
             return null;
 
@@ -85,7 +100,7 @@ public sealed class WebRefreshTokenService
         sel.Transaction = tx;
         // ConsumedAt only guards legacy tombstones; ReplacementTokenHash is no longer used.
         sel.CommandText = @"
-            SELECT Username, DiscordUserId, ExpiresAt
+            SELECT Username, DiscordUserId, ExpiresAt, TokenStamp
             FROM WebRefreshTokens WHERE TokenHash = $h AND ConsumedAt IS NULL";
         sel.Parameters.AddWithValue("$h", hash);
         string username, discordUserId, expRaw;
@@ -97,6 +112,7 @@ public sealed class WebRefreshTokenService
             username = r.GetString(0).Trim();
             discordUserId = r.GetString(1).Trim();
             expRaw = r.GetString(2);
+            tokenStamp = r.IsDBNull(3) ? "" : r.GetString(3);
         }
 
         var valid = DateTimeOffset.TryParse(
@@ -116,7 +132,7 @@ public sealed class WebRefreshTokenService
             return null;
         }
 
-        var currentUsername = TryFindActiveUsername(conn, tx, discordUserId, username, out var currentDiscordId);
+        var currentUsername = TryFindActiveUsername(conn, tx, discordUserId, username, tokenStamp, out var currentDiscordId);
         if (currentUsername is null)
         {
             tx.Commit();
@@ -124,7 +140,19 @@ public sealed class WebRefreshTokenService
             return null;
         }
 
-        var (newToken, expiresAt) = InsertForUser(conn, currentUsername, currentDiscordId, tx);
+        if (revoke)
+        {
+            // The same write transaction consumes the valid refresh token and revokes its account generation.
+            using var bump = conn.CreateCommand();
+            bump.Transaction = tx;
+            bump.CommandText = "UPDATE WebUsers SET TokenVersion = TokenVersion + 1 WHERE Username = $u COLLATE NOCASE";
+            bump.Parameters.AddWithValue("$u", currentUsername);
+            bump.ExecuteNonQuery();
+            tx.Commit();
+            return null;
+        }
+
+        var (newToken, expiresAt) = InsertForUser(conn, currentUsername, currentDiscordId, tokenStamp, tx);
 
         tx.Commit();
         return (newToken, expiresAt, currentUsername, currentDiscordId);
@@ -134,7 +162,8 @@ public sealed class WebRefreshTokenService
     /// Returns the still-active account for the row's Discord id when it still owns <paramref name="username"/>.
     /// </summary>
     private static string? TryFindActiveUsername(
-        SqliteConnection conn, SqliteTransaction tx, string discordUserId, string username, out string canonicalId)
+        SqliteConnection conn, SqliteTransaction tx, string discordUserId, string username, string tokenStamp,
+        out string canonicalId)
     {
         canonicalId = "";
         if (!ulong.TryParse(discordUserId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) || id == 0)
@@ -143,10 +172,12 @@ public sealed class WebRefreshTokenService
         canonicalId = id.ToString(CultureInfo.InvariantCulture);
         using var user = conn.CreateCommand();
         user.Transaction = tx;
-        user.CommandText = @"
+        user.CommandText = $@"
             SELECT Username FROM WebUsers
-            WHERE ltrim(trim(DiscordUserId), '0') = $d AND IsActive = 1";
+            WHERE ltrim(trim(DiscordUserId), '0') = $d AND IsActive = 1
+              AND {WebAuthService.TokenStampSql} = $stamp";
         user.Parameters.AddWithValue("$d", canonicalId);
+        user.Parameters.AddWithValue("$stamp", tokenStamp);
         var activeUsername = (user.ExecuteScalar() as string)?.Trim();
         return activeUsername is not null &&
             string.Equals(activeUsername, username, StringComparison.OrdinalIgnoreCase)
@@ -165,8 +196,8 @@ public sealed class WebRefreshTokenService
         DeleteByHash(conn, hash);
     }
 
-    /// <summary>Revokes a session without replacing it (logout).</summary>
-    public void RevokePlain(string plain) => DeleteByPlain(plain);
+    /// <summary>Revokes the account's current web sessions when presented with a valid refresh token.</summary>
+    public void RevokePlain(string plain) => _ = Consume(plain, revoke: true, out _, out _);
 
     private static int DeleteByHash(SqliteConnection conn, string hash, SqliteTransaction? tx = null)
     {

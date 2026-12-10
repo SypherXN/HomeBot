@@ -19,6 +19,19 @@ class Program
     private IServiceProvider _services = null!;
 
     /// <summary>
+    /// 0 until one-time Ready setup is in progress; Ready fires again on every gateway
+    /// reconnect, and repeating setup would duplicate slash modules and background workers.
+    /// Reset to 0 when setup throws so the next Ready can retry.
+    /// </summary>
+    private int _readyInitialized;
+
+    /// <summary>
+    /// 0 until modules are loaded. Never reset: <c>AddModulesAsync</c> throws when a module
+    /// is already loaded, and a partially loaded assembly cannot be repaired by retrying.
+    /// </summary>
+    private int _modulesInitialized;
+
+    /// <summary>
     /// Starts the bot process.
     /// </summary>
     static async Task Main() => await new Program().RunAsync();
@@ -70,7 +83,23 @@ class Program
             return Task.CompletedTask;
         };
 
-        _ = apiTask;
+        // The API host must outlive the bot and never fail silently: awaiting it lets a
+        // Kestrel fault or unexpected shutdown exit RunAsync so the supervisor restarts us.
+        if (IsApiEnabled())
+        {
+            try
+            {
+                await apiTask;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"❌ API host failed: {ex}");
+                throw;
+            }
+
+            Console.WriteLine("ℹ️ API host stopped; exiting so the service can restart.");
+            return;
+        }
 
         await Task.Delay(-1);
     }
@@ -98,18 +127,38 @@ class Program
     {
         Console.WriteLine($"✅ HomeBot connected as {_client.CurrentUser}");
 
-        await _interactions.AddModulesAsync(typeof(Program).Assembly, _services);
+        // Ready re-fires on every reconnect; setup must run once, but a failure (e.g. a
+        // transient Discord error while registering commands) must not leave the bot
+        // half-initialised for the rest of the process lifetime.
+        if (Interlocked.Exchange(ref _readyInitialized, 1) != 0)
+            return;
 
-        using var scope = _services.CreateScope();
-        var reminderService = scope.ServiceProvider.GetRequiredService<ReminderService>();
-        _ = reminderService.StartAsync(); // fire and forget
+        try
+        {
+            if (Interlocked.Exchange(ref _modulesInitialized, 1) == 0)
+                await _interactions.AddModulesAsync(typeof(Program).Assembly, _services);
 
-        var budgetAlerts = scope.ServiceProvider.GetRequiredService<BudgetNotificationService>();
-        _ = budgetAlerts.StartAsync(); // fire and forget
+            // Resolve both singletons before anything is started so a resolution failure
+            // cannot leave only one worker running.
+            using var scope = _services.CreateScope();
+            var reminderService = scope.ServiceProvider.GetRequiredService<ReminderService>();
+            var budgetAlerts = scope.ServiceProvider.GetRequiredService<BudgetNotificationService>();
 
-        // Guild-only registration keeps slash command updates instant while developing.
-        var guildId = GetGuildId();
-        await _interactions.RegisterCommandsToGuildAsync(guildId);
+            // Guild-only registration keeps slash command updates instant while developing.
+            // Registration runs first: if it throws, no workers have started yet, so the
+            // reset below can retry on the next Ready without duplicating polling loops.
+            var guildId = GetGuildId();
+            await _interactions.RegisterCommandsToGuildAsync(guildId);
+
+            _ = reminderService.StartAsync(); // fire and forget
+            _ = budgetAlerts.StartAsync(); // fire and forget
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"❌ HomeBot Ready setup failed (will retry on next reconnect): {ex}");
+            Interlocked.Exchange(ref _readyInitialized, 0);
+            throw;
+        }
     }
 
     /// <summary>

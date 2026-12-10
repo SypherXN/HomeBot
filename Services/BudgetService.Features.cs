@@ -153,24 +153,26 @@ public partial class BudgetService
         bool applyColor,
         ulong actor)
     {
+        var sets = new List<string>();
         using var conn = _db.GetConnection();
         conn.Open();
-        var sets = new List<string>();
         var cmd = conn.CreateCommand();
         if (!string.IsNullOrWhiteSpace(name))
         {
             sets.Add("Name=$n");
             cmd.Parameters.AddWithValue("$n", name.Trim());
         }
-        if (!string.IsNullOrWhiteSpace(accountType))
+        var nextType = string.IsNullOrWhiteSpace(accountType) ? null : accountType.Trim();
+        if (nextType != null)
         {
             sets.Add("AccountType=$t");
-            cmd.Parameters.AddWithValue("$t", accountType.Trim());
+            cmd.Parameters.AddWithValue("$t", nextType);
         }
-        if (!string.IsNullOrWhiteSpace(currency))
+        var nextCurrency = string.IsNullOrWhiteSpace(currency) ? null : currency.Trim().ToUpperInvariant();
+        if (nextCurrency != null)
         {
             sets.Add("Currency=$c");
-            cmd.Parameters.AddWithValue("$c", currency.Trim().ToUpperInvariant());
+            cmd.Parameters.AddWithValue("$c", nextCurrency);
         }
         if (creditLimit.HasValue)
         {
@@ -184,9 +186,45 @@ public partial class BudgetService
         }
         if (sets.Count == 0)
             return false;
+
+        using var tx = conn.BeginTransaction(deferred: false);
+        cmd.Transaction = tx;
+
+        if (nextType != null || nextCurrency != null)
+        {
+            using var read = conn.CreateCommand();
+            read.Transaction = tx;
+            read.CommandText = "SELECT AccountType, Currency FROM BudgetAccounts WHERE Id=$id";
+            read.Parameters.AddWithValue("$id", id);
+            using var reader = read.ExecuteReader();
+            if (!reader.Read())
+                return false;
+            var existingType = reader.GetString(0);
+            var existingCurrency = reader.GetString(1);
+            reader.Close();
+
+            var convertingInvestment = nextType != null && IsInvestmentType(existingType) != IsInvestmentType(nextType);
+            var changingCurrency = nextCurrency != null && !string.Equals(existingCurrency.Trim(), nextCurrency, StringComparison.OrdinalIgnoreCase);
+
+            if (convertingInvestment || changingCurrency)
+            {
+                using var txCheck = conn.CreateCommand();
+                txCheck.Transaction = tx;
+                txCheck.CommandText = "SELECT EXISTS(SELECT 1 FROM BudgetTransactions WHERE AccountId=$id OR TransferToAccountId=$id)";
+                txCheck.Parameters.AddWithValue("$id", id);
+                if (Convert.ToInt64(txCheck.ExecuteScalar()) != 0)
+                {
+                    if (convertingInvestment)
+                        throw new ArgumentException("Cannot convert an account with existing transactions to or from an investment account.");
+                    throw new ArgumentException("Cannot change currency on an account with existing transactions.");
+                }
+            }
+        }
+
         cmd.CommandText = $"UPDATE BudgetAccounts SET {string.Join(", ", sets)} WHERE Id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         var ok = cmd.ExecuteNonQuery() > 0;
+        tx.Commit();
         if (ok) Audit(actor, "account", id, "update");
         return ok;
     }

@@ -28,14 +28,23 @@ public class ReminderService
     }
 
     /// <summary>
-    /// Starts the reminder polling loop.
+    /// Starts the reminder polling loop. A failed poll is logged and retried; a transient
+    /// Discord or DB error must never kill the loop until the next process restart.
     /// </summary>
     public async Task StartAsync()
     {
         var pollSeconds = ReadReminderPollSeconds();
         while (true)
         {
-            await CheckReminders();
+            try
+            {
+                await CheckReminders();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[HomeBot Reminder] Poll failed: {ex}");
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(pollSeconds));
         }
     }
@@ -86,6 +95,16 @@ public class ReminderService
         WriteSeriesStart(conn, id, next);
     }
 
+    /// <summary>One due-reminder row, copied out of the reader before any async work.</summary>
+    private sealed record DueReminder(
+        int Id,
+        string Title,
+        string Start,
+        string Offset,
+        int ReminderSent,
+        ulong? Assigned,
+        string Recurrence);
+
     /// <summary>
     /// Checks active reminders and sends due notifications.
     /// </summary>
@@ -94,181 +113,216 @@ public class ReminderService
         using var conn = _db.GetConnection();
         conn.Open();
 
-        var cmd = conn.CreateCommand();
+        var due = new List<DueReminder>();
 
-        cmd.CommandText = @"
+        // Materialize rows and close the reader before any await: the connection also
+        // runs UPDATEs below and a live reader must not span Discord/push I/O.
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
             SELECT Id, Title, StartDateTime, ReminderOffset, ReminderSent, AssignedTo, Recurrence
             FROM CalendarItems
             WHERE Status = 'active' 
             AND ReminderOffset IS NOT NULL 
             AND ReminderOffset != ''";
 
-        using var reader = cmd.ExecuteReader();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                // A single NULL cannot schedule a reminder; skip it instead of letting
+                // GetString abort the whole poll.
+                if (reader.IsDBNull(2) || reader.IsDBNull(3))
+                    continue;
+
+                due.Add(new DueReminder(
+                    reader.GetInt32(0),
+                    reader.IsDBNull(1) ? "" : reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.IsDBNull(4) ? 0 : reader.GetInt32(4),
+                    reader.IsDBNull(5) ? null : (ulong?)reader.GetInt64(5),
+                    reader.IsDBNull(6) ? "" : reader.GetString(6)));
+            }
+        }
 
         var now = DateTime.Now;
 
-        while (reader.Read())
+        foreach (var reminder in due)
         {
-            int id = reader.GetInt32(0);
-            string title = reader.GetString(1);
-            string startStr = reader.GetString(2);
-            string offsetStr = reader.GetString(3);
-            int reminderSent = reader.GetInt32(4);
-
-            ulong? assigned = reader.IsDBNull(5) ? null : (ulong?)reader.GetInt64(5);
-            string recurrence = reader.IsDBNull(6) ? "" : reader.GetString(6);
-
-            string mention;
-
-            if (!assigned.HasValue)
+            try
             {
-                mention = "";
+                await ProcessReminder(conn, reminder, now);
             }
-            else if (assigned.Value == 0)
+            catch (Exception ex)
             {
-                mention = "@everyone";
+                // One bad reminder/channel must not abort the rest of this tick.
+                Console.WriteLine($"[HomeBot Reminder] Reminder #{reminder.Id} failed: {ex}");
             }
-            else
+        }
+    }
+
+    private async Task ProcessReminder(SqliteConnection conn, DueReminder reminder, DateTime now)
+    {
+        int id = reminder.Id;
+        string title = reminder.Title;
+        string startStr = reminder.Start;
+        string offsetStr = reminder.Offset;
+        int reminderSent = reminder.ReminderSent;
+
+        ulong? assigned = reminder.Assigned;
+        string recurrence = reminder.Recurrence;
+
+        string mention;
+
+        if (!assigned.HasValue)
+        {
+            mention = "";
+        }
+        else if (assigned.Value == 0)
+        {
+            mention = "@everyone";
+        }
+        else
+        {
+            mention = $"<@{assigned.Value}>";
+        }
+
+        if (!DateTime.TryParse(startStr, out var start))
+            return;
+
+        if (!double.TryParse(offsetStr, out var seconds))
+            return;
+
+        var titleForMessage = title;
+        var eventTimeForReminder = start;
+
+        // Heal stuck monthly/yearly rows that never advanced (constant re-fire).
+        // If the reminder became due more than ~2 minutes ago, advance without notifying again.
+        if (!string.IsNullOrWhiteSpace(recurrence) && reminderSent == 0)
+        {
+            var healed = CalendarRecurrenceAdvance.AdvancePastStaleReminders(
+                start,
+                recurrence,
+                TimeSpan.FromSeconds(seconds),
+                now);
+            if (healed > start)
             {
-                mention = $"<@{assigned.Value}>";
+                WriteSeriesStart(conn, id, healed);
+                start = healed;
+                eventTimeForReminder = healed;
             }
+        }
 
-            if (!DateTime.TryParse(startStr, out var start))
-                continue;
-
-            if (!double.TryParse(offsetStr, out var seconds))
-                continue;
-
-            var titleForMessage = title;
-            var eventTimeForReminder = start;
-            var suppressSend = false;
-
-            // Heal stuck monthly/yearly rows that never advanced (constant re-fire).
-            // If the reminder became due more than ~2 minutes ago, advance without notifying again.
-            if (!string.IsNullOrWhiteSpace(recurrence) && reminderSent == 0)
+        if (!string.IsNullOrWhiteSpace(recurrence))
+        {
+            try
             {
-                var healed = CalendarRecurrenceAdvance.AdvancePastStaleReminders(
-                    start,
-                    recurrence,
-                    TimeSpan.FromSeconds(seconds),
-                    now);
-                if (healed > start)
+                var instanceKey = CalendarService.NormalizeDbStartToInstanceKeyUtc(
+                    start.ToString("yyyy-MM-dd HH:mm"));
+                if (CalendarService.TryLoadRecurrenceExceptionForReminder(
+                        conn,
+                        id,
+                        instanceKey,
+                        out var overrideTitle,
+                        out var overrideStartZ,
+                        out var suppressSend))
                 {
-                    WriteSeriesStart(conn, id, healed);
-                    start = healed;
-                    eventTimeForReminder = healed;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(recurrence))
-            {
-                try
-                {
-                    var instanceKey = CalendarService.NormalizeDbStartToInstanceKeyUtc(
-                        start.ToString("yyyy-MM-dd HH:mm"));
-                    if (CalendarService.TryLoadRecurrenceExceptionForReminder(
-                            conn,
-                            id,
-                            instanceKey,
-                            out var overrideTitle,
-                            out var overrideStartZ,
-                            out suppressSend))
+                    if (suppressSend)
                     {
-                        if (suppressSend)
-                        {
-                            AdvanceRecurringStart(conn, id, start, recurrence);
-                            continue;
-                        }
+                        AdvanceRecurringStart(conn, id, start, recurrence);
+                        return;
+                    }
 
-                        if (!string.IsNullOrEmpty(overrideTitle))
-                            titleForMessage = overrideTitle;
-                        if (!string.IsNullOrWhiteSpace(overrideStartZ) &&
-                            DateTimeOffset.TryParse(
-                                overrideStartZ,
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                System.Globalization.DateTimeStyles.AssumeUniversal |
-                                System.Globalization.DateTimeStyles.AdjustToUniversal,
-                                out var dto))
-                        {
-                            eventTimeForReminder = dto.UtcDateTime;
-                        }
+                    if (!string.IsNullOrEmpty(overrideTitle))
+                        titleForMessage = overrideTitle;
+                    if (!string.IsNullOrWhiteSpace(overrideStartZ) &&
+                        DateTimeOffset.TryParse(
+                            overrideStartZ,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.AssumeUniversal |
+                            System.Globalization.DateTimeStyles.AdjustToUniversal,
+                            out var dto))
+                    {
+                        eventTimeForReminder = dto.UtcDateTime;
                     }
                 }
-                catch
-                {
-                    // Bad start string — skip this row.
-                    continue;
-                }
             }
-
-            var reminderTime = eventTimeForReminder.AddSeconds(-seconds);
-
-            if (reminderSent == 0 && now >= reminderTime)
+            catch
             {
-                var channelId = _binding.GetChannel("calendar");
-
-                if (!channelId.HasValue)
-                    continue;
-
-                var channel = _client.GetChannel(channelId.Value) as IMessageChannel;
-
-                if (channel != null)
-                {
-                    await channel.SendMessageAsync(
-                        $"⏰ Reminder: {mention}\n" +
-                        $"🆔 ID: #{id}\n" +
-                        $"📝 Name: {titleForMessage}\n" +
-                        $"📅 Event Time: {eventTimeForReminder}",
-                        allowedMentions: AllowedMentions.All
-                    );
-                }
-
-                if (ShouldSendCalendarReminderDm() &&
-                    assigned.HasValue &&
-                    assigned.Value != 0 &&
-                    _prefs.ShouldReceive(assigned.Value, "calendar_dm") &&
-                    _client.GetUser(assigned.Value) is IUser dmUser)
-                {
-                    try
-                    {
-                        await dmUser.SendMessageAsync(
-                            $"⏰ **Calendar reminder**\n" +
-                            $"📝 {titleForMessage}\n" +
-                            $"📅 {eventTimeForReminder:yyyy-MM-dd HH:mm}");
-                    }
-                    catch
-                    {
-                        // DMs may be disabled — channel reminder still sent.
-                    }
-                }
-
-                if (assigned.HasValue &&
-                    assigned.Value != 0 &&
-                    _prefs.ShouldReceive(assigned.Value, "calendar_dm"))
-                {
-                    await _push.TryNotifyUserAsync(
-                        assigned.Value,
-                        "Calendar reminder",
-                        $"{titleForMessage} · {eventTimeForReminder:yyyy-MM-dd HH:mm}",
-                        $"/calendar?highlight={id}");
-                }
-
-                if (!string.IsNullOrWhiteSpace(recurrence))
-                {
-                    AdvanceRecurringStart(conn, id, start, recurrence);
-                }
-                else
-                {
-                    var updateCmd = conn.CreateCommand();
-                    updateCmd.CommandText = @"
-                        UPDATE CalendarItems
-                        SET ReminderSent = 1
-                        WHERE Id = $id";
-
-                    updateCmd.Parameters.AddWithValue("$id", id);
-                    updateCmd.ExecuteNonQuery();
-                }
+                // Bad start string — skip this row.
+                return;
             }
+        }
+
+        var reminderTime = eventTimeForReminder.AddSeconds(-seconds);
+
+        if (reminderSent != 0 || now < reminderTime)
+            return;
+
+        var channelId = _binding.GetChannel("calendar");
+
+        if (!channelId.HasValue)
+            return;
+
+        var channel = _client.GetChannel(channelId.Value) as IMessageChannel;
+
+        if (channel != null)
+        {
+            await channel.SendMessageAsync(
+                $"⏰ Reminder: {mention}\n" +
+                $"🆔 ID: #{id}\n" +
+                $"📝 Name: {titleForMessage}\n" +
+                $"📅 Event Time: {eventTimeForReminder}",
+                allowedMentions: AllowedMentions.All
+            );
+        }
+
+        // Persist sent state before the best-effort DM/push notifications: a prefs, DM or
+        // push failure must not re-send the primary channel reminder every poll.
+        if (!string.IsNullOrWhiteSpace(recurrence))
+        {
+            AdvanceRecurringStart(conn, id, start, recurrence);
+        }
+        else
+        {
+            var updateCmd = conn.CreateCommand();
+            updateCmd.CommandText = @"
+                UPDATE CalendarItems
+                SET ReminderSent = 1
+                WHERE Id = $id";
+
+            updateCmd.Parameters.AddWithValue("$id", id);
+            updateCmd.ExecuteNonQuery();
+        }
+
+        if (ShouldSendCalendarReminderDm() &&
+            assigned.HasValue &&
+            assigned.Value != 0 &&
+            _prefs.ShouldReceive(assigned.Value, "calendar_dm") &&
+            _client.GetUser(assigned.Value) is IUser dmUser)
+        {
+            try
+            {
+                await dmUser.SendMessageAsync(
+                    $"⏰ **Calendar reminder**\n" +
+                    $"📝 {titleForMessage}\n" +
+                    $"📅 {eventTimeForReminder:yyyy-MM-dd HH:mm}");
+            }
+            catch
+            {
+                // DMs may be disabled — channel reminder still sent.
+            }
+        }
+
+        if (assigned.HasValue &&
+            assigned.Value != 0 &&
+            _prefs.ShouldReceive(assigned.Value, "calendar_dm"))
+        {
+            await _push.TryNotifyUserAsync(
+                assigned.Value,
+                "Calendar reminder",
+                $"{titleForMessage} · {eventTimeForReminder:yyyy-MM-dd HH:mm}",
+                $"/calendar?highlight={id}");
         }
     }
 }

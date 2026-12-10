@@ -296,26 +296,31 @@ public partial class BudgetService
         return reader.Read() ? ReadTransaction(reader) : null;
     }
 
-    /// <summary>Page-only child hydration: two batched queries instead of two per row.</summary>
+    /// <summary>Child hydration: two batched queries instead of two per row.</summary>
     private static void HydrateTransactionChildren(
-        SqliteConnection conn, SqliteTransaction? tx, List<BudgetTransactionListItemModel> list)
+        SqliteConnection conn, SqliteTransaction? tx, List<BudgetTransactionListItemModel> list, bool allRows = false)
     {
         if (list.Count == 0)
             return;
 
-        var ids = list.Select(t => t.Id).ToList();
         var byId = list.ToDictionary(t => t.Id);
-        var idList = string.Join(",", Enumerable.Range(0, ids.Count).Select(i => $"$id{i}"));
+        List<int>? ids = null;
+        string? whereIn = null;
+        if (!allRows)
+        {
+            ids = list.Select(t => t.Id).ToList();
+            var idList = string.Join(",", Enumerable.Range(0, ids.Count).Select(i => $"$id{i}"));
+            whereIn = $" WHERE TransactionId IN ({idList})";
+        }
 
         using (var cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
             cmd.CommandText = $@"
                 SELECT TransactionId, Id, CategoryId, SpentByUserId, Amount
-                FROM BudgetTransactionSplits
-                WHERE TransactionId IN ({idList})
+                FROM BudgetTransactionSplits{whereIn}
                 ORDER BY Id";
-            BindIds(cmd, ids);
+            if (ids != null) BindIds(cmd, ids);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -330,16 +335,16 @@ public partial class BudgetService
             }
         }
 
+        var tagsWhere = ids != null ? whereIn!.Replace("TransactionId", "tt.TransactionId") : "";
         using (var cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
             cmd.CommandText = $@"
                 SELECT tt.TransactionId, tg.Name
                 FROM BudgetTransactionTags tt
-                JOIN BudgetTags tg ON tg.Id = tt.TagId
-                WHERE tt.TransactionId IN ({idList})
+                JOIN BudgetTags tg ON tg.Id = tt.TagId{tagsWhere}
                 ORDER BY tt.TransactionId, tt.TagId";
-            BindIds(cmd, ids);
+            if (ids != null) BindIds(cmd, ids);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -1099,50 +1104,8 @@ public partial class BudgetService
                 list.Add(ReadTransaction(reader));
         }
 
-        foreach (var t in list)
-        {
-            t.Splits = LoadSplits(conn, t.Id);
-            t.Tags = LoadTagNames(conn, t.Id);
-        }
-
+        HydrateTransactionChildren(conn, null, list, allRows: true);
         AttachShareSummaries(conn, list);
-        return list;
-    }
-
-    private static List<BudgetTransactionSplitModel> LoadSplits(SqliteConnection conn, int transactionId)
-    {
-        var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            SELECT Id, CategoryId, SpentByUserId, Amount FROM BudgetTransactionSplits
-            WHERE TransactionId=$id";
-        cmd.Parameters.AddWithValue("$id", transactionId);
-        var list = new List<BudgetTransactionSplitModel>();
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-        {
-            list.Add(new BudgetTransactionSplitModel
-            {
-                Id = reader.GetInt32(0),
-                CategoryId = reader.IsDBNull(1) ? null : reader.GetInt32(1),
-                SpentByUserId = reader.IsDBNull(2) ? null : (ulong)reader.GetInt64(2),
-                Amount = reader.GetDouble(3)
-            });
-        }
-        return list;
-    }
-
-    private static List<string> LoadTagNames(SqliteConnection conn, int transactionId)
-    {
-        var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            SELECT tg.Name FROM BudgetTransactionTags tt
-            JOIN BudgetTags tg ON tg.Id = tt.TagId
-            WHERE tt.TransactionId=$id";
-        cmd.Parameters.AddWithValue("$id", transactionId);
-        var list = new List<string>();
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-            list.Add(reader.GetString(0));
         return list;
     }
 

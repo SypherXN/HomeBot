@@ -159,9 +159,14 @@ export default function CalendarPage() {
     return [fromYmd];
   }, [anchorYmd, effectiveViewerZone]);
 
+  const rangeSeqRef = useRef(0);
+  const tasksSeqRef = useRef(0);
+
   const loadRange = useCallback(async () => {
+    const seq = ++rangeSeqRef.current;
     if (!canAuth) {
       setRange(null);
+      setRangeLoading(false);
       return;
     }
     setRangeLoading(true);
@@ -175,34 +180,44 @@ export default function CalendarPage() {
         effectiveViewerZone,
         showCompleted
       );
+      if (seq !== rangeSeqRef.current) return;
       setRange(data);
     } catch (err) {
+      if (seq !== rangeSeqRef.current) return;
       setRangeError(err instanceof Error ? err.message : String(err));
       setRange(null);
     } finally {
-      setRangeLoading(false);
+      if (seq === rangeSeqRef.current) {
+        setRangeLoading(false);
+      }
     }
   }, [canAuth, tok, rangeYmd.fromYmd, rangeYmd.toYmd, userFilter, effectiveViewerZone, showCompleted]);
 
   const loadTasks = useCallback(async () => {
+    const seq = ++tasksSeqRef.current;
     if (!canAuth) {
       setTasksData(null);
+      setTasksLoading(false);
       return;
     }
     setTasksLoading(true);
     setTasksError(null);
     try {
       const data = await getCalendarItems(tok, tasksPage, { type: "task" });
+      if (seq !== tasksSeqRef.current) return;
       if (data.items.length === 0 && data.hasPrev) {
         setTasksPage((p) => Math.max(0, p - 1));
         return;
       }
       setTasksData(data);
     } catch (err) {
+      if (seq !== tasksSeqRef.current) return;
       setTasksError(err instanceof Error ? err.message : String(err));
       setTasksData(null);
     } finally {
-      setTasksLoading(false);
+      if (seq === tasksSeqRef.current) {
+        setTasksLoading(false);
+      }
     }
   }, [canAuth, tok, tasksPage]);
 

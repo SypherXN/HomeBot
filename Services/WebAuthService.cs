@@ -12,6 +12,9 @@ public sealed class WebAuthService
 {
     private static readonly Regex UsernamePattern = new("^[a-zA-Z0-9_-]{3,40}$", RegexOptions.CultureInvariant);
 
+    // Include the row id so deleting and re-creating a user cannot revive their credentials.
+    internal const string TokenStampSql = "(Id || ':' || TokenVersion)";
+
     private readonly DatabaseService _db;
 
     public WebAuthService(DatabaseService db)
@@ -27,6 +30,31 @@ public sealed class WebAuthService
 
     public static bool IsJwtSecretConfigured(string? secret) =>
         !string.IsNullOrEmpty(secret) && Encoding.UTF8.GetByteCount(secret) >= 32;
+
+    internal bool TryValidateAccessToken(string token, string secret, out ulong actor)
+    {
+        actor = 0;
+        if (!HomeBotJwtTokens.TryValidate(token, secret, out var username, out var discordId, out var stamp) ||
+            string.IsNullOrEmpty(stamp) ||
+            !ulong.TryParse(discordId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) || id == 0)
+            return false;
+
+        using var conn = _db.GetConnection();
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $@"
+            SELECT 1 FROM WebUsers
+            WHERE Username = $u COLLATE NOCASE AND IsActive = 1
+              AND ltrim(trim(DiscordUserId), '0') = $d AND {TokenStampSql} = $stamp";
+        cmd.Parameters.AddWithValue("$u", username);
+        cmd.Parameters.AddWithValue("$d", id.ToString(CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("$stamp", stamp);
+        if (cmd.ExecuteScalar() is null)
+            return false;
+
+        actor = id;
+        return true;
+    }
 
     public int CountUsers()
     {
@@ -138,7 +166,7 @@ public sealed class WebAuthService
         using var conn = _db.GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE WebUsers SET IsActive = 0 WHERE Username = $u COLLATE NOCASE";
+        cmd.CommandText = "UPDATE WebUsers SET IsActive = 0, TokenVersion = TokenVersion + 1 WHERE Username = $u COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$u", username.Trim());
         if (cmd.ExecuteNonQuery() == 0)
             return ApiResults.NotFound("User not found.");
@@ -154,7 +182,9 @@ public sealed class WebAuthService
         using var conn = _db.GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE WebUsers SET PasswordHash = $p WHERE Username = $u COLLATE NOCASE AND IsActive = 1";
+        cmd.CommandText = @"
+            UPDATE WebUsers SET PasswordHash = $p, TokenVersion = TokenVersion + 1
+            WHERE Username = $u COLLATE NOCASE AND IsActive = 1";
         cmd.Parameters.AddWithValue("$p", HashPassword(newPassword));
         cmd.Parameters.AddWithValue("$u", username.Trim());
         if (cmd.ExecuteNonQuery() == 0)
@@ -293,13 +323,18 @@ public sealed class WebAuthService
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
-    public (string accessToken, string username, string discordUserId)? TryLogin(string username, string password)
+    public (string accessToken, string username, string discordUserId)? TryLogin(string username, string password) =>
+        TryLogin(username, password, out _);
+
+    internal (string accessToken, string username, string discordUserId)? TryLogin(
+        string username, string password, out string tokenStamp)
     {
+        tokenStamp = "";
         var secret = ReadJwtSecret();
         if (!IsJwtSecretConfigured(secret))
             return null;
 
-        if (!TryGetUserCredentials(username.Trim(), out var storedHash, out var discordUserId, out var isActive, out _))
+        if (!TryGetUserCredentials(username.Trim(), out var storedHash, out var discordUserId, out var isActive, out tokenStamp))
             return null;
 
         if (!isActive)
@@ -308,7 +343,7 @@ public sealed class WebAuthService
         if (!VerifyPassword(password, storedHash))
             return null;
 
-        var token = HomeBotJwtTokens.CreateAccessToken(username.Trim(), discordUserId, secret!);
+        var token = HomeBotJwtTokens.CreateAccessToken(username.Trim(), discordUserId, secret!, tokenStamp: tokenStamp);
         return (token, username.Trim(), discordUserId);
     }
 
@@ -318,8 +353,14 @@ public sealed class WebAuthService
     /// </summary>
     public (string AccessToken, string Username, string DiscordUserId)? TryIssueJwtForWebUserByDiscordId(
         string discordUserIdDigits,
-        bool markDiscordVerified = false)
+        bool markDiscordVerified = false) =>
+        TryIssueJwtForWebUserByDiscordId(discordUserIdDigits, out _, markDiscordVerified);
+
+    internal (string AccessToken, string Username, string DiscordUserId)? TryIssueJwtForWebUserByDiscordId(
+        string discordUserIdDigits, out string tokenStamp, bool markDiscordVerified = false,
+        string? expectedTokenStamp = null)
     {
+        tokenStamp = "";
         var secret = ReadJwtSecret();
         if (!IsJwtSecretConfigured(secret))
             return null;
@@ -341,18 +382,19 @@ public sealed class WebAuthService
                 return null;
         }
 
-        cmd.CommandText = @"
-            SELECT Username FROM WebUsers
+        cmd.CommandText = $@"
+            SELECT Username, {TokenStampSql} FROM WebUsers
             WHERE ltrim(trim(DiscordUserId), '0') = $d AND IsActive = 1";
-        var o = cmd.ExecuteScalar();
-        if (o is null)
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
             return null;
 
-        var username = Convert.ToString(o, CultureInfo.InvariantCulture)!.Trim();
-        if (username.Length == 0)
+        var username = reader.GetString(0).Trim();
+        tokenStamp = reader.GetString(1);
+        if (username.Length == 0 || (expectedTokenStamp is not null && expectedTokenStamp != tokenStamp))
             return null;
 
-        var token = HomeBotJwtTokens.CreateAccessToken(username, d, secret!);
+        var token = HomeBotJwtTokens.CreateAccessToken(username, d, secret!, tokenStamp: tokenStamp);
         return (token, username, d);
     }
 
@@ -437,18 +479,18 @@ public sealed class WebAuthService
         out string passwordHash,
         out string discordUserId,
         out bool isActive,
-        out bool isAdmin)
+        out string tokenStamp)
     {
         passwordHash = "";
         discordUserId = "";
         isActive = true;
-        isAdmin = false;
+        tokenStamp = "";
 
         using var conn = _db.GetConnection();
         conn.Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            SELECT PasswordHash, DiscordUserId, IsActive, IsAdmin
+        cmd.CommandText = $@"
+            SELECT PasswordHash, DiscordUserId, IsActive, {TokenStampSql}
             FROM WebUsers WHERE Username = $u COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$u", username);
 
@@ -459,7 +501,7 @@ public sealed class WebAuthService
         passwordHash = reader.GetString(0);
         discordUserId = reader.GetString(1);
         isActive = reader.GetInt32(2) == 1;
-        isAdmin = reader.GetInt32(3) == 1;
+        tokenStamp = reader.GetString(3);
         return true;
     }
 

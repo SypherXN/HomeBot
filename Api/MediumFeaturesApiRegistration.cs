@@ -63,7 +63,7 @@ public static class MediumFeaturesApiRegistration
         {
             if (body is null || string.IsNullOrWhiteSpace(body.Name))
                 return ApiResults.BadRequest("Request body with name is required.", "missing_body");
-            if (!TryActor(http.Query, out var actor, out var err))
+            if (!HomeBotApiRegistration.TryActor(http.HttpContext, out var actor, out var err))
                 return err!;
 
             var nameErr = Validation.ValidateName(body.Name);
@@ -168,23 +168,5 @@ public static class MediumFeaturesApiRegistration
     /// <summary>Legacy entry — webhooks are registered via <see cref="PolishApiRegistration"/>.</summary>
     public static void MapWebhookApi(this WebApplication app, IServiceProvider root)
     {
-    }
-
-    public static bool TryActorPublic(IQueryCollection query, out ulong actor, out IResult? error) =>
-        TryActor(query, out actor, out error);
-
-    private static bool TryActor(IQueryCollection query, out ulong actor, out IResult? error)
-    {
-        actor = 0;
-        error = null;
-        if (!ulong.TryParse(query["actorUserId"], out actor) || actor == 0)
-        {
-            error = ApiResults.BadRequest(
-                "Non-zero query parameter 'actorUserId' (Discord user id) is required.",
-                "actor_required");
-            return false;
-        }
-
-        return true;
     }
 }

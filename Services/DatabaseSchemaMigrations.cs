@@ -459,6 +459,24 @@ public static class DatabaseSchemaMigrations
             SchemaMigrationRunner.TryAddColumn(conn,
                 "ALTER TABLE WebRefreshTokens ADD COLUMN ReplacementTokenHash TEXT");
         }),
+        new SchemaMigrationRunner.Migration("017_budget_transaction_indexes", conn =>
+        {
+            SchemaMigrationRunner.Execute(conn, @"
+                CREATE INDEX IF NOT EXISTS IX_BudgetTransactions_AccountId
+                    ON BudgetTransactions(AccountId);
+                CREATE INDEX IF NOT EXISTS IX_BudgetTransactions_TransferToAccountId
+                    ON BudgetTransactions(TransferToAccountId);
+                CREATE INDEX IF NOT EXISTS IX_BudgetTransactionSplits_TransactionId
+                    ON BudgetTransactionSplits(TransactionId);
+            ");
+        }),
+        new SchemaMigrationRunner.Migration("018_web_session_generation", conn =>
+        {
+            SchemaMigrationRunner.TryAddColumn(conn,
+                "ALTER TABLE WebUsers ADD COLUMN TokenVersion INTEGER NOT NULL DEFAULT 0");
+            SchemaMigrationRunner.TryAddColumn(conn,
+                "ALTER TABLE WebRefreshTokens ADD COLUMN TokenStamp TEXT");
+        }),
     };
 
     internal static void RejectDuplicateWebDiscordIdentities(SqliteConnection conn)

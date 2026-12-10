@@ -216,11 +216,11 @@ public sealed class DiscordOAuthService
             }
         }
 
-        var fresh = _auth.TryIssueJwtForWebUserByDiscordId(discordUserId);
+        var fresh = _auth.TryIssueJwtForWebUserByDiscordId(discordUserId, out var tokenStamp);
         if (fresh is null || !string.Equals(fresh.Value.Username, username, StringComparison.OrdinalIgnoreCase))
             return ApiResults.BadRequest("Account no longer exists or has changed.", "oauth_account_invalid");
 
-        var (rPlain, rExp) = _refreshTokens.IssueForUser(username, discordUserId);
+        var (rPlain, rExp) = _refreshTokens.IssueForUser(username, discordUserId, tokenStamp);
         var refreshSec = (int)Math.Clamp((rExp - DateTimeOffset.UtcNow).TotalSeconds, 1, int.MaxValue);
         tokens = new DiscordOAuthConsumeResult(
             fresh.Value.AccessToken,

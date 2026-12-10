@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getBudgetGoals,
   getBudgetSummaryMonth,
@@ -26,36 +26,71 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
   const [trends, setTrends] = useState<BudgetTrendPoint[]>([]);
   const [ytdIncome, setYtdIncome] = useState(0);
   const [ytdExpenses, setYtdExpenses] = useState(0);
+  const [summaryWarning, setSummaryWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
+    setSummaryWarning(null);
     try {
+      const now = new Date();
+      const currentYear = now.getFullYear();
+      const monthsBack =
+        year < currentYear ? Math.max(12, (currentYear - year) * 12 + (now.getMonth() + 1) + 1) : 12;
       const months = Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`);
       const [tax, g, tr, ...summaries] = await Promise.all([
         getBudgetTaxSummary(token, year),
         getBudgetGoals(token),
-        getBudgetTrends(token, 12, "category"),
-        ...months.map((m) => getBudgetSummaryMonth(token, m).catch(() => null)),
+        getBudgetTrends(token, monthsBack, "category"),
+        ...months.map((m) =>
+          getBudgetSummaryMonth(token, m).then(
+            (data) => ({ ok: true as const, month: m, data }),
+            (err: unknown) => ({ ok: false as const, month: m, err })
+          )
+        ),
       ]);
+      if (seq !== loadSeqRef.current) return;
+
+      const failedMonths: string[] = [];
+      let firstSummaryError: unknown = null;
+      const incomes: number[] = [];
+      const expensesList: number[] = [];
+      for (const s of summaries) {
+        if (!s.ok) {
+          failedMonths.push(s.month);
+          if (firstSummaryError === null) firstSummaryError = s.err;
+          continue;
+        }
+        incomes.push(s.data.totalIncome);
+        expensesList.push(s.data.totalExpenses);
+      }
+      if (failedMonths.length === months.length) {
+        throw firstSummaryError instanceof Error
+          ? firstSummaryError
+          : new Error("Failed to load monthly summaries.");
+      }
+
       setTaxLines(tax);
       setGoals(g);
       setTrends(tr);
-      let income = 0;
-      let expenses = 0;
-      for (const s of summaries) {
-        if (!s) continue;
-        income += s.totalIncome;
-        expenses += s.totalExpenses;
+      setYtdIncome(sumMoney(incomes));
+      setYtdExpenses(sumMoney(expensesList));
+      if (failedMonths.length > 0) {
+        setSummaryWarning(
+          `Some monthly summaries failed to load (${failedMonths.join(", ")}); YTD totals may be incomplete.`
+        );
       }
-      setYtdIncome(income);
-      setYtdExpenses(expenses);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [token, year]);
 
@@ -65,8 +100,10 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
 
   const taxTotal = sumMoney(taxLines.map((l) => l.total));
 
+  const yearPrefix = `${year}-`;
   const trendByMonth = new Map<string, number>();
   for (const t of trends) {
+    if (!t.month.startsWith(yearPrefix)) continue;
     trendByMonth.set(t.month, (trendByMonth.get(t.month) ?? 0) + t.total);
   }
   const trendMonths = [...trendByMonth.entries()].sort((a, b) => a[0].localeCompare(b[0]));
@@ -78,6 +115,11 @@ export default function BudgetAnnualSnapshot({ token, year }: Props) {
 
       {loading && <p className="text-sm text-slate-500">Loading…</p>}
       {error && <p className="text-sm text-red-300">{error}</p>}
+      {!loading && !error && summaryWarning && (
+        <p className="mb-3 rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+          {summaryWarning}
+        </p>
+      )}
 
       {!loading && !error && (
         <div className="space-y-4">
