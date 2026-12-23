@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 /// <summary>
@@ -5,6 +6,27 @@ using System.Text.RegularExpressions;
 /// </summary>
 public static class ReminderParser
 {
+    /// <summary>
+    /// Reads a stored or submitted offset: plain seconds, or shorthand such as 1d.
+    /// </summary>
+    public static bool TryGetSeconds(string? raw, out double seconds)
+    {
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out seconds))
+            return true;
+
+        var span = Parse(raw ?? "");
+        seconds = span?.TotalSeconds ?? 0;
+        return span.HasValue;
+    }
+
+    /// <summary>
+    /// The form saved in <c>ReminderOffset</c>: seconds. Blank or unreadable input is kept as is.
+    /// </summary>
+    public static string ToStorage(string? raw) =>
+        TryGetSeconds(raw, out var seconds)
+            ? seconds.ToString(CultureInfo.InvariantCulture)
+            : raw ?? "";
+
     /// <summary>
     /// Parses reminder text into a <see cref="TimeSpan"/>.
     /// </summary>

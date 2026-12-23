@@ -745,7 +745,7 @@ public sealed class ApiMutationTests : IDisposable
         var detail = await _client.GetFromJsonAsync<JsonElement>($"/api/calendar/items/{id}");
         Assert.True(detail.GetProperty("allDay").GetBoolean());
         Assert.Equal("weekly", detail.GetProperty("recurrence").GetString());
-        Assert.Equal("30m", detail.GetProperty("reminder").GetString());
+        Assert.Equal("1800", detail.GetProperty("reminder").GetString());
         Assert.Equal(assignee.ToString(), detail.GetProperty("assignedTo").GetString());
 
         var clearEnd = await _client.PatchAsJsonAsync(

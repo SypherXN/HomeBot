@@ -62,7 +62,7 @@ public class CalendarService
         cmd.Parameters.AddWithValue("$start", start);
         cmd.Parameters.AddWithValue("$end", end);
         cmd.Parameters.AddWithValue("$allDay", allDay ? 1 : 0);
-        cmd.Parameters.AddWithValue("$reminder", reminder);
+        cmd.Parameters.AddWithValue("$reminder", ReminderParser.ToStorage(reminder));
         cmd.Parameters.AddWithValue("$link", link);
         cmd.Parameters.AddWithValue("$recurrence", recurrence);
         cmd.Parameters.AddWithValue("$timezone", timezone);
@@ -364,8 +364,8 @@ public class CalendarService
 
         if (applyReminder)
         {
-            var newReminder = reminder ?? "";
-            if (!string.Equals(newReminder, rowReminder, StringComparison.Ordinal))
+            var newReminder = ReminderParser.ToStorage(reminder);
+            if (!string.Equals(newReminder, ReminderParser.ToStorage(rowReminder), StringComparison.Ordinal))
                 rearmReminder = true;
             updates.Add("ReminderOffset = $reminder");
             cmd.Parameters.AddWithValue("$reminder", newReminder);

@@ -15,6 +15,7 @@ public class ReminderService
     private readonly WebPushService _push;
     // ponytail: unbounded in theory, but one entry per misconfigured due reminder per process; a long-idle channel stays quiet.
     private readonly HashSet<long> _unreachableChannelWarned = new();
+    private readonly HashSet<int> _unreadableOffsetWarned = new();
 
     public ReminderService(
         DatabaseService db,
@@ -266,8 +267,12 @@ public class ReminderService
         if (!TryParseStoredStart(startStr, out var start))
             return;
 
-        if (!double.TryParse(offsetStr, out var seconds))
+        if (!ReminderParser.TryGetSeconds(offsetStr, out var seconds))
+        {
+            if (_unreadableOffsetWarned.Add(id))
+                Console.WriteLine($"[HomeBot Reminder] Reminder #{id} skipped: unreadable offset '{offsetStr}'.");
             return;
+        }
 
         var titleForMessage = title;
         var eventTimeForReminder = start;

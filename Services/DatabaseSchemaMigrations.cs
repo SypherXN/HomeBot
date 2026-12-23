@@ -482,7 +482,47 @@ public static class DatabaseSchemaMigrations
             SchemaMigrationRunner.TryAddColumn(conn,
                 "ALTER TABLE WebOAuthExchangeCodes ADD COLUMN TokenStamp TEXT");
         }),
+        new SchemaMigrationRunner.Migration("020_calendar_reminder_offset_seconds", NormalizeReminderOffsets),
     };
+
+    /// <summary>
+    /// Some edits saved shorthand such as 1d, which was never sent. Rewrite it as seconds. One-off
+    /// items that already started are marked sent so they do not all post at once; upcoming ones
+    /// stay unsent and post as soon as they are due.
+    /// </summary>
+    private static void NormalizeReminderOffsets(SqliteConnection conn)
+    {
+        var rows = new List<(long Id, string Offset)>();
+        using (var list = conn.CreateCommand())
+        {
+            list.CommandText = @"
+                SELECT Id, ReminderOffset FROM CalendarItems
+                WHERE ReminderOffset GLOB '*[A-Za-z]*'";
+            using var reader = list.ExecuteReader();
+            while (reader.Read())
+                rows.Add((reader.GetInt64(0), reader.GetString(1)));
+        }
+
+        foreach (var row in rows)
+        {
+            if (!ReminderParser.TryGetSeconds(row.Offset, out _))
+                continue;
+
+            using var update = conn.CreateCommand();
+            update.CommandText = @"
+                UPDATE CalendarItems
+                SET ReminderOffset = $offset,
+                    ReminderSent = CASE
+                        WHEN IFNULL(Recurrence, '') = ''
+                             AND IFNULL(StartDateTime, '') <> ''
+                             AND StartDateTime < strftime('%Y-%m-%d %H:%M', 'now')
+                        THEN 1 ELSE ReminderSent END
+                WHERE Id = $id";
+            update.Parameters.AddWithValue("$offset", ReminderParser.ToStorage(row.Offset));
+            update.Parameters.AddWithValue("$id", row.Id);
+            update.ExecuteNonQuery();
+        }
+    }
 
     internal static void RejectDuplicateWebDiscordIdentities(SqliteConnection conn)
     {
