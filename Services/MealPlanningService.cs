@@ -253,7 +253,11 @@ public sealed class MealPlanningService
         var label = !string.IsNullOrWhiteSpace(custom) ? custom : recipeName ?? "Meal";
         var title = $"{TitleCaseSlot(slot)}: {label}";
         var tz = _config.Get("timezone") ?? "UTC";
-        var (start, end) = SlotTimes(planDate, slot);
+        var (startWall, endWall) = SlotTimes(planDate, slot);
+        // Slot hours are household wall time; the column stores UTC.
+        var zone = TimeZoneResolver.Resolve(tz, TimeZoneResolver.DefaultHouseholdTimeZoneId);
+        var start = CalendarService.NormalizeCalendarUserInputToUtcStorage(startWall, zone);
+        var end = CalendarService.NormalizeCalendarUserInputToUtcStorage(endWall, zone);
 
         var calId = _calendar.AddItem(title, "event", start, end, false, "30m", null, notes, "", "", "", tz);
         using var upd = conn.CreateCommand();

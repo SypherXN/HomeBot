@@ -72,11 +72,16 @@ public static class WebhooksApiRegistration
 
             var config = root.GetRequiredService<ConfigService>();
             var tz = config.Get("timezone") ?? "UTC";
+            var eventTz = TimeZoneResolver.Resolve(body.Timezone ?? tz, TimeZoneResolver.DefaultHouseholdTimeZoneId);
+            // Same rule as the web create path: submitted times are wall time in the event zone.
+            string ToUtc(string? raw) => string.IsNullOrWhiteSpace(raw)
+                ? ""
+                : CalendarService.NormalizeCalendarUserInputToUtcStorage(raw.Trim(), eventTz);
             root.GetRequiredService<CalendarService>().AddItem(
                 body.Title!,
                 "event",
-                body.Start ?? DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm"),
-                body.End ?? "",
+                body.Start is null ? DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm") : ToUtc(body.Start),
+                ToUtc(body.End),
                 body.AllDay,
                 body.Reminder ?? "",
                 body.AssignedToUserId,

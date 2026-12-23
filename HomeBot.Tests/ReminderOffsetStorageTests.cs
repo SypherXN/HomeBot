@@ -34,6 +34,10 @@ public sealed class ReminderOffsetStorageTests : IDisposable
         Assert.Equal(stored, ReminderParser.ToStorage(input));
 
     [Fact]
+    public void Reminder_time_is_a_Discord_timestamp_of_the_stored_utc_instant() =>
+        Assert.Equal("<t:86400:F>", ReminderService.DiscordTime(new DateTime(1970, 1, 2)));
+
+    [Fact]
     public void Migration_converts_shorthand_without_replaying_past_reminders()
     {
         var db = new DatabaseService(_dbPath);

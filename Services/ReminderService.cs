@@ -165,6 +165,10 @@ public class ReminderService
         cmd.Parameters.AddWithValue("$recurrence", snapshot.Recurrence);
     }
 
+    /// <summary>Discord renders this tag in each reader's own time zone.</summary>
+    internal static string DiscordTime(DateTime utc) =>
+        $"<t:{new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds()}:F>";
+
     /// <summary>One due-reminder row, copied out of the reader before any async work.</summary>
     internal sealed record DueReminder(
         int Id,
@@ -222,7 +226,8 @@ public class ReminderService
             }
         }
 
-        var now = DateTime.Now;
+        // Stored starts are UTC, whatever zone the host is in.
+        var now = DateTime.UtcNow;
 
         foreach (var reminder in due)
         {
@@ -384,7 +389,7 @@ public class ReminderService
                 $"⏰ Reminder: {mention}\n" +
                 $"🆔 ID: #{id}\n" +
                 $"📝 Name: {titleForMessage}\n" +
-                $"📅 Event Time: {eventTimeForReminder}",
+                $"📅 Event Time: {DiscordTime(eventTimeForReminder)}",
                 allowedMentions: AllowedMentions.All
             );
         }
@@ -409,7 +414,7 @@ public class ReminderService
                 await dmUser.SendMessageAsync(
                     $"⏰ **Calendar reminder**\n" +
                     $"📝 {titleForMessage}\n" +
-                    $"📅 {eventTimeForReminder:yyyy-MM-dd HH:mm}");
+                    $"📅 {DiscordTime(eventTimeForReminder)}");
             }
             catch
             {
@@ -424,7 +429,7 @@ public class ReminderService
             await _push.TryNotifyUserAsync(
                 assigned.Value,
                 "Calendar reminder",
-                $"{titleForMessage} · {eventTimeForReminder:yyyy-MM-dd HH:mm}",
+                $"{titleForMessage} · {eventTimeForReminder:yyyy-MM-dd HH:mm} UTC",
                 $"/calendar?highlight={id}");
         }
     }
